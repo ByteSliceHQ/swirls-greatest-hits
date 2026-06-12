@@ -1,0 +1,237 @@
+version: 1
+
+// Hall cover, pillar 2: agent analytics. Ship your edge/server log
+// hits to a token-verified webhook; a classifier keeps only known AI
+// crawlers and agents (GPTBot, ClaudeBot, PerplexityBot, ...), banks
+// them to a stream, and a weekly rollup shows which AI operators are
+// reading your site and what they read.
+
+secret aeo_keys {
+  vars: [TRAFFIC_TOKEN]
+}
+
+webhook agent_hit {
+  label: "Agent Hit Ingest"
+  description: "POST request log lines here from your edge middleware or log shipper."
+  enabled: true
+  secret: aeo_keys.TRAFFIC_TOKEN
+  header: "X-Traffic-Token"
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["user_agent"],
+      "properties": {
+        "user_agent": { "type": "string" },
+        "path": { "type": "string" },
+        "status": { "type": "number" }
+      },
+      "additionalProperties": true
+    }
+  }
+}
+
+schedule traffic_weekly {
+  label: "Weekly agent traffic rollup"
+  cron: "0 9 * * 3"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow record_hit {
+  label: "Classify Agent Hit"
+  description: "Keeps only hits from known AI crawlers and agents."
+
+  root {
+    type: code
+    label: "Classify user agent"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["user_agent"],
+        "properties": {
+          "user_agent": { "type": "string" },
+          "path": { "type": "string" },
+          "status": { "type": "number" }
+        },
+        "additionalProperties": true
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["is_ai_agent", "bot", "operator", "purpose", "path", "hit_at"],
+        "properties": {
+          "is_ai_agent": { "type": "boolean" },
+          "bot": { "type": "string" },
+          "operator": { "type": "string" },
+          "purpose": { "type": "string" },
+          "path": { "type": "string" },
+          "hit_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const ua = (context.nodes.root.input.user_agent || '').toLowerCase()
+      const known = [
+        { sig: 'gptbot', bot: 'GPTBot', operator: 'OpenAI', purpose: 'training' },
+        { sig: 'oai-searchbot', bot: 'OAI-SearchBot', operator: 'OpenAI', purpose: 'search' },
+        { sig: 'chatgpt-user', bot: 'ChatGPT-User', operator: 'OpenAI', purpose: 'live answer' },
+        { sig: 'claudebot', bot: 'ClaudeBot', operator: 'Anthropic', purpose: 'training' },
+        { sig: 'claude-web', bot: 'Claude-Web', operator: 'Anthropic', purpose: 'live answer' },
+        { sig: 'claude-user', bot: 'Claude-User', operator: 'Anthropic', purpose: 'live answer' },
+        { sig: 'perplexitybot', bot: 'PerplexityBot', operator: 'Perplexity', purpose: 'search' },
+        { sig: 'perplexity-user', bot: 'Perplexity-User', operator: 'Perplexity', purpose: 'live answer' },
+        { sig: 'google-extended', bot: 'Google-Extended', operator: 'Google', purpose: 'training' },
+        { sig: 'googleother', bot: 'GoogleOther', operator: 'Google', purpose: 'research' },
+        { sig: 'meta-externalagent', bot: 'Meta-ExternalAgent', operator: 'Meta', purpose: 'training' },
+        { sig: 'amazonbot', bot: 'Amazonbot', operator: 'Amazon', purpose: 'search' },
+        { sig: 'bytespider', bot: 'Bytespider', operator: 'ByteDance', purpose: 'training' },
+        { sig: 'ccbot', bot: 'CCBot', operator: 'Common Crawl', purpose: 'dataset' }
+      ]
+      const match = known.filter(k => ua.indexOf(k.sig) >= 0)[0]
+      return {
+        is_ai_agent: Boolean(match),
+        bot: match ? match.bot : '',
+        operator: match ? match.operator : '',
+        purpose: match ? match.purpose : '',
+        path: context.nodes.root.input.path || '/',
+        hit_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow traffic_report {
+  label: "Weekly Agent Traffic Report"
+  description: "Rolls up a week of AI crawler hits by operator, purpose, and most-read pages."
+
+  root {
+    type: stream
+    label: "Read week of hits"
+    stream: agent_hits
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 7 * 86400000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node rollup {
+    type: code
+    label: "Roll up hits"
+    code: @ts {
+      const hits = context.nodes.root.output || []
+      const bump = (list, key, extra) => {
+        if (!key) return
+        let entry = list.filter(e => e.name === key)[0]
+        if (!entry) {
+          entry = { name: key, count: 0, extra: extra || '' }
+          list.push(entry)
+        }
+        entry.count = entry.count + 1
+      }
+      const byBot = []
+      const byPath = []
+      const byPurpose = []
+      for (const h of hits) {
+        bump(byBot, h.bot, h.operator)
+        bump(byPath, h.path, '')
+        bump(byPurpose, h.purpose, '')
+      }
+      const top = (list, n) => list.slice().sort((a, b) => b.count - a.count).slice(0, n)
+      return {
+        week_of: new Date().toISOString().slice(0, 10),
+        total_hits: hits.length,
+        by_bot: top(byBot, 10),
+        by_path: top(byPath, 10),
+        by_purpose: top(byPurpose, 5)
+      }
+    }
+  }
+
+  node narrate {
+    type: ai
+    label: "Narrate trends"
+    kind: text
+    model: "google/gemini-2.5-flash"
+    temperature: 0.4
+    maxTokens: 300
+    prompt: @ts {
+      return 'Write a terse weekly summary (under 120 words, plain text) of this AI crawler traffic rollup: who is reading the site most, what they read, the training vs live-answer split, and one observation worth acting on (e.g. a page AI agents love that should be kept fresh, or an operator conspicuously absent).\n\n'
+        + JSON.stringify(context.nodes.rollup.output)
+    }
+  }
+
+  node traffic_email {
+    type: email
+    label: "Email traffic report"
+    from: "AEO <aeo@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      const r = context.nodes.rollup.output
+      return 'AI agent traffic: ' + r.total_hits + ' hits this week'
+    }
+    text: @ts {
+      const r = context.nodes.rollup.output
+      const botLines = r.by_bot.map(b => '- ' + b.name + ' (' + b.extra + '): ' + b.count)
+      const pathLines = r.by_path.map(p => '- ' + p.name + ': ' + p.count)
+      return context.nodes.narrate.output + '\n\n'
+        + 'By crawler:\n' + (botLines.length > 0 ? botLines.join('\n') : 'none') + '\n\n'
+        + 'Most-read pages:\n' + (pathLines.length > 0 ? pathLines.join('\n') : 'none')
+    }
+  }
+
+  flow {
+    root -> rollup
+    rollup -> narrate
+    narrate -> traffic_email
+  }
+}
+
+stream agent_hits {
+  label: "AI agent hits"
+  workflow: record_hit
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["bot", "operator", "purpose", "path", "hit_at"],
+          "properties": {
+            "bot": { "type": "string" },
+            "operator": { "type": "string" },
+            "purpose": { "type": "string" },
+            "path": { "type": "string" },
+            "hit_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.output.root?.is_ai_agent === true
+      }
+      prepare: @ts {
+        const h = context.output.root!
+        return {
+          bot: h.bot,
+          operator: h.operator,
+          purpose: h.purpose,
+          path: h.path,
+          hit_at: h.hit_at
+        }
+      }
+    }
+  }
+}
+
+trigger on_agent_hit {
+  webhook:agent_hit -> record_hit
+  enabled: true
+}
+
+trigger on_traffic_weekly {
+  schedule:traffic_weekly -> traffic_report
+  enabled: true
+}

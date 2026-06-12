@@ -1,0 +1,321 @@
+version: 1
+
+// Typefully-style ideas and inspiration: capture raw ideas from anywhere
+// via a webhook, and generate polished post ideas with AI either on demand
+// (form) or every Monday morning (schedule). Ideas are emailed and banked.
+
+form idea_request {
+  label: "Generate Post Ideas"
+  description: "Ask AI for a batch of post ideas on a topic."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "properties": {
+        "topic": { "type": "string", "title": "Topic" },
+        "audience": { "type": "string", "title": "Audience" },
+        "count": { "type": "number", "title": "How many ideas (1-10)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+secret ideas_keys {
+  vars: [IDEA_CAPTURE_TOKEN]
+}
+
+webhook idea_capture {
+  label: "Capture Idea"
+  description: "Save a raw idea from anywhere (browser extension, shortcut, another tool)."
+  enabled: true
+  secret: ideas_keys.IDEA_CAPTURE_TOKEN
+  header: "X-Capture-Token"
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string" },
+        "source": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule weekly_ideas {
+  label: "Monday idea drop"
+  cron: "0 9 * * 1"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow generate_ideas {
+  label: "Generate Post Ideas"
+  description: "Brainstorms post ideas with AI, seeded by recently captured raw ideas, then emails the batch and banks it."
+
+  root {
+    type: code
+    label: "Apply defaults"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "properties": {
+          "topic": { "type": "string" },
+          "audience": { "type": "string" },
+          "count": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["topic", "audience", "count"],
+        "properties": {
+          "topic": { "type": "string" },
+          "audience": { "type": "string" },
+          "count": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input || {}
+      const count = Math.max(1, Math.min(10, input.count || 5))
+      return {
+        topic: input.topic || 'building a product in public',
+        audience: input.audience || 'founders and developers',
+        count: count
+      }
+    }
+  }
+
+  node read_captured {
+    type: stream
+    label: "Read captured ideas"
+    stream: captured_ideas
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node brainstorm {
+    type: ai
+    label: "Brainstorm ideas"
+    kind: object
+    model: "google/gemini-2.5-flash"
+    temperature: 0.9
+    prompt: @ts {
+      const cfg = context.nodes.root.output
+      const captured = context.nodes.read_captured.output || []
+      const seeds = captured.slice(0, 5).map(c => '- ' + c.text).join('\n')
+      return 'You are an idea generator for social content aimed at ' + cfg.audience + '.\n'
+        + 'Generate ' + cfg.count + ' distinct post ideas about: ' + cfg.topic + '.\n'
+        + 'For each idea provide a hook (the scroll-stopping first line), the post body, and the best format: single, thread, or linkedin.\n'
+        + 'Avoid generic advice; be specific and opinionated.'
+        + (seeds.length > 0 ? '\n\nRaw notes captured by the author, use them as seeds where relevant:\n' + seeds : '')
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["ideas"],
+        "properties": {
+          "ideas": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["hook", "body", "format"],
+              "properties": {
+                "hook": { "type": "string" },
+                "body": { "type": "string" },
+                "format": { "type": "string", "enum": ["single", "thread", "linkedin"] }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node format_digest {
+    type: code
+    label: "Format idea email"
+    code: @ts {
+      const cfg = context.nodes.root.output
+      const ideas = context.nodes.brainstorm.output.ideas
+      const sections = ideas.map((idea, i) => {
+        return (i + 1) + '. [' + idea.format + '] ' + idea.hook + '\n' + idea.body
+      })
+      return {
+        body: 'Post ideas about ' + cfg.topic + ' for ' + cfg.audience + ':\n\n' + sections.join('\n\n')
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["body"],
+        "properties": {
+          "body": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node send_ideas {
+    type: email
+    label: "Email ideas"
+    from: "Swirls Socials <ideas@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'Post ideas: ' + context.nodes.root.output.topic
+    }
+    text: @ts {
+      return context.nodes.format_digest.output.body
+    }
+  }
+
+  flow {
+    root -> read_captured
+    read_captured -> brainstorm
+    brainstorm -> format_digest
+    format_digest -> send_ideas
+  }
+}
+
+workflow save_idea {
+  label: "Save Captured Idea"
+  description: "Normalizes a raw idea captured via webhook so it can be banked."
+
+  root {
+    type: code
+    label: "Normalize idea"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string" },
+          "source": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["text", "source", "captured_at"],
+        "properties": {
+          "text": { "type": "string" },
+          "source": { "type": "string" },
+          "captured_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      return {
+        text: (input.text || '').trim(),
+        source: input.source || 'webhook',
+        captured_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+stream captured_ideas {
+  label: "Captured ideas"
+  description: "Raw ideas saved from anywhere. Seeds the weekly brainstorm."
+  workflow: save_idea
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["text", "captured_at"],
+          "properties": {
+            "text": { "type": "string" },
+            "source": { "type": "string" },
+            "captured_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.text ?? '').length > 0
+      }
+      prepare: @ts {
+        const idea = context.output.root!
+        return {
+          text: idea.text,
+          source: idea.source,
+          captured_at: idea.captured_at
+        }
+      }
+    }
+  }
+}
+
+stream idea_bank {
+  label: "Idea bank"
+  description: "Every AI-generated idea batch, kept for reuse."
+  workflow: generate_ideas
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["topic", "ideas", "generated_at"],
+          "properties": {
+            "topic": { "type": "string" },
+            "audience": { "type": "string" },
+            "ideas": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "hook": { "type": "string" },
+                  "body": { "type": "string" },
+                  "format": { "type": "string", "enum": ["single", "thread", "linkedin"] }
+                }
+              }
+            },
+            "generated_at": { "type": "string" }
+          }
+        }
+      }
+      prepare: @ts {
+        const cfg = context.nodes.root.output
+        return {
+          topic: cfg.topic,
+          audience: cfg.audience,
+          ideas: context.nodes.brainstorm.output.ideas,
+          generated_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_idea_form {
+  form:idea_request -> generate_ideas
+  enabled: true
+}
+
+trigger on_weekly_ideas {
+  schedule:weekly_ideas -> generate_ideas
+  enabled: true
+}
+
+trigger on_idea_capture {
+  webhook:idea_capture -> save_idea
+  enabled: true
+}

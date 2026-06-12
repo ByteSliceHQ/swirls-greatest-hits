@@ -1,0 +1,284 @@
+version: 1
+
+// n8n's flagship demo: an AI agent with tools. This agent can do live
+// web research (parallel search) AND consult your own data (the price
+// snapshots stream from price_watch.swirls). Ask it anything via the
+// form, or let the Monday schedule compile a competitive brief.
+
+secret agent_keys {
+  vars: [OPENROUTER_API_KEY]
+}
+
+form ops_question {
+  label: "Ask the Ops Agent"
+  description: "Ask a question. The agent can search the web and check your competitor price data."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["question"],
+      "properties": {
+        "question": { "type": "string", "title": "Question" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule weekly_brief {
+  label: "Monday competitive brief"
+  cron: "0 9 * * 1"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow web_research {
+  label: "Web Research Tool"
+  description: "Tool: multi-query web search for current information on a question."
+
+  root {
+    type: code
+    label: "Question in"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["question"],
+        "properties": {
+          "question": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return { question: (context.nodes.root.input.question || '').trim() }
+    }
+  }
+
+  node searcher {
+    type: parallel
+    label: "Search the web"
+    operation: search
+    objective: @ts {
+      return 'Find current, factual information to answer: ' + context.nodes.root.output.question
+    }
+    searchQueries: @ts {
+      const q = context.nodes.root.output.question
+      return [q, q + ' 2026', q + ' pricing comparison']
+    }
+  }
+
+  node digest_results {
+    type: code
+    label: "Digest results"
+    code: @ts {
+      return {
+        findings: JSON.stringify(context.nodes.searcher.output).slice(0, 8000)
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["findings"],
+        "properties": {
+          "findings": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  flow {
+    root -> searcher
+    searcher -> digest_results
+  }
+}
+
+workflow competitor_prices {
+  label: "Competitor Prices Tool"
+  description: "Tool: latest competitor price snapshots collected by price_watch."
+
+  root {
+    type: code
+    label: "Tool call in"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "properties": {
+          "competitor": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+    code: @ts {
+      return { competitor: (context.nodes.root.input.competitor || '').toLowerCase() }
+    }
+  }
+
+  node latest_snapshots {
+    type: stream
+    label: "Read price snapshots"
+    stream: price_snapshots
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node summarize_prices {
+    type: code
+    label: "Summarize latest"
+    code: @ts {
+      const records = context.nodes.latest_snapshots.output || []
+      const latest = records.length > 0 ? records[0] : null
+      const wanted = context.nodes.root.output.competitor
+      const snaps = latest
+        ? (latest.snapshots || []).filter(s => wanted.length === 0 || s.competitor.toLowerCase().indexOf(wanted) >= 0)
+        : []
+      return {
+        checked_at: latest ? latest.checked_at : 'never',
+        data: JSON.stringify(snaps).slice(0, 8000)
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["checked_at", "data"],
+        "properties": {
+          "checked_at": { "type": "string" },
+          "data": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  flow {
+    root -> latest_snapshots
+    latest_snapshots -> summarize_prices
+  }
+}
+
+agent ops_assistant {
+  label: "Ops Assistant"
+  description: "Answers operational questions using web research and internal competitor price data."
+  provider: openrouter
+  model: "google/gemini-2.5-flash"
+  secrets: agent_keys
+  maxSteps: 8
+  temperature: 0.3
+  tools: [web_research, competitor_prices]
+
+  system: @ts {
+    return [
+      'You are an operations research assistant.',
+      'Use the web_research tool for anything that needs current external information.',
+      'Use the competitor_prices tool when the question involves competitor pricing; it returns the latest scraped snapshots.',
+      'Always say which tools you used. Answer in plain text, concise and concrete.',
+      'If the data is insufficient, say what is missing instead of guessing.'
+    ].join('\n')
+  }
+}
+
+workflow ask_ops {
+  label: "Ask Ops Agent"
+  description: "Runs the ops agent on a question and emails the answer."
+
+  root {
+    type: code
+    label: "Prepare question"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "properties": {
+          "question": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["question"],
+        "properties": {
+          "question": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const q = (context.nodes.root.input.question || '').trim()
+      return {
+        question: q.length > 0
+          ? q
+          : 'Compile a short competitive brief: summarize the latest competitor price snapshots and search the web for any notable competitor news this week.'
+      }
+    }
+  }
+
+  node assistant {
+    type: agent
+    label: "Run agent"
+    agent: ops_assistant
+    prompt: @ts {
+      return context.nodes.root.output.question
+    }
+  }
+
+  node send_answer {
+    type: email
+    label: "Email answer"
+    from: "Ops Agent <agent@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'Ops agent: ' + context.nodes.root.output.question.slice(0, 80)
+    }
+    text: @ts {
+      return '' + context.nodes.assistant.output
+    }
+  }
+
+  flow {
+    root -> assistant
+    assistant -> send_answer
+  }
+}
+
+stream ops_answers {
+  label: "Agent answers"
+  description: "Every question and answer, for audit and reuse."
+  workflow: ask_ops
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["question", "answer", "asked_at"],
+          "properties": {
+            "question": { "type": "string" },
+            "answer": { "type": "string" },
+            "asked_at": { "type": "string" }
+          }
+        }
+      }
+      prepare: @ts {
+        return {
+          question: context.nodes.root.output.question,
+          answer: '' + (context.nodes.assistant?.output ?? ''),
+          asked_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_ops_question {
+  form:ops_question -> ask_ops
+  enabled: true
+}
+
+trigger on_weekly_brief {
+  schedule:weekly_brief -> ask_ops
+  enabled: true
+}

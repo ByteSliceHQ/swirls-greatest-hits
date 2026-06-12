@@ -1,0 +1,725 @@
+version: 1
+
+// A cover of Hall (usehall.com), pillar 1: AI answer visibility.
+// Configure your brand once (AI discovers the buyer prompts), then a
+// daily sweep asks each prompt across multiple AI engines, scores
+// whether and how your brand shows up, tracks competitor share of
+// voice and cited domains, alerts on visibility drops, and ships a
+// weekly report with concrete content recommendations.
+
+form configure_brand {
+  label: "Configure Brand"
+  description: "Your brand, domain, and competitors. AI will suggest the buyer prompts to track."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["brand"],
+      "properties": {
+        "brand": { "type": "string", "title": "Brand name" },
+        "domain": { "type": "string", "title": "Your domain" },
+        "competitors": { "type": "string", "title": "Competitors (comma separated)" },
+        "topics": { "type": "string", "title": "Topics or category (e.g. workflow automation)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+form track_prompt {
+  label: "Track a Prompt"
+  description: "A question your buyers ask AI assistants, e.g. best uptime monitoring tool for agencies."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["prompt"],
+      "properties": {
+        "prompt": { "type": "string", "title": "Prompt to track" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule visibility_tick {
+  label: "Daily visibility sweep"
+  cron: "0 6 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+schedule aeo_weekly {
+  label: "Weekly AEO report"
+  cron: "0 9 * * 2"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow setup_brand {
+  label: "Set Up Brand Profile"
+  description: "Normalizes the brand profile and AI-discovers the buyer prompts worth tracking."
+
+  root {
+    type: code
+    label: "Normalize profile"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["brand"],
+        "properties": {
+          "brand": { "type": "string" },
+          "domain": { "type": "string" },
+          "competitors": { "type": "string" },
+          "topics": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["brand", "domain", "competitors", "topics"],
+        "properties": {
+          "brand": { "type": "string" },
+          "domain": { "type": "string" },
+          "competitors": { "type": "array", "items": { "type": "string" } },
+          "topics": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      const competitors = (input.competitors || '')
+        .split(',')
+        .map(c => c.trim())
+        .filter(c => c.length > 0)
+      return {
+        brand: (input.brand || '').trim(),
+        domain: (input.domain || '').trim(),
+        competitors: competitors,
+        topics: input.topics || ''
+      }
+    }
+  }
+
+  node discover {
+    type: ai
+    label: "Discover buyer prompts"
+    kind: object
+    model: "google/gemini-2.5-flash"
+    temperature: 0.7
+    prompt: @ts {
+      const p = context.nodes.root.output
+      return 'Generate 10 realistic questions that potential buyers would ask an AI assistant when researching the category below. Mix comparison questions, best-of questions, and problem-first questions. Do NOT mention the brand itself in the questions - these are neutral buyer prompts the brand wants to appear in answers for.\n\n'
+        + 'Brand: ' + p.brand + '\n'
+        + 'Category/topics: ' + (p.topics || 'infer from the brand') + '\n'
+        + 'Known competitors: ' + (p.competitors.join(', ') || 'unknown')
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["suggested_prompts"],
+        "properties": {
+          "suggested_prompts": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node brand_profile {
+    type: code
+    label: "Assemble profile"
+    code: @ts {
+      const p = context.nodes.root.output
+      return {
+        brand: p.brand,
+        domain: p.domain,
+        competitors: p.competitors,
+        topics: p.topics,
+        suggested_prompts: context.nodes.discover.output.suggested_prompts.slice(0, 10),
+        configured_at: new Date().toISOString()
+      }
+    }
+  }
+
+  flow {
+    root -> discover
+    discover -> brand_profile
+  }
+}
+
+workflow save_prompt {
+  label: "Save Tracked Prompt"
+
+  root {
+    type: code
+    label: "Normalize prompt"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["prompt"],
+        "properties": {
+          "prompt": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["prompt", "added_at"],
+        "properties": {
+          "prompt": { "type": "string" },
+          "added_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        prompt: (context.nodes.root.input.prompt || '').trim(),
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow check_visibility {
+  label: "Daily Visibility Sweep"
+  description: "Asks every tracked prompt across multiple AI engines and scores brand presence, competitor share of voice, and cited domains."
+
+  root {
+    type: stream
+    label: "Read brand profile"
+    stream: brand_config
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_prompts {
+    type: stream
+    label: "Read tracked prompts"
+    stream: tracked_prompts
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_prev {
+    type: stream
+    label: "Read previous runs"
+    stream: visibility_runs
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node build_promptset {
+    type: code
+    label: "Build prompt set"
+    code: @ts {
+      const configs = context.nodes.root.output || []
+      const config = configs.length > 0 ? configs[0] : null
+      const userPrompts = (context.nodes.read_prompts.output || []).map(p => p.prompt)
+      const suggested = config ? (config.suggested_prompts || []) : []
+      const merged = userPrompts.concat(suggested)
+      const unique = merged.filter((p, i, arr) => arr.map(x => x.toLowerCase()).indexOf(p.toLowerCase()) === i)
+      const prompts = unique.slice(0, 12).map(p => {
+        return {
+          prompt: p,
+          brand: config ? config.brand : '',
+          competitors: config ? config.competitors : []
+        }
+      })
+      return {
+        has_config: config !== null && prompts.length > 0,
+        brand: config ? config.brand : '',
+        prompts: prompts
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_config", "brand", "prompts"],
+        "properties": {
+          "has_config": { "type": "boolean" },
+          "brand": { "type": "string" },
+          "prompts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "prompt": { "type": "string" },
+                "brand": { "type": "string" },
+                "competitors": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Configured?"
+    cases: ["sweep", "idle"]
+    router: @ts {
+      return context.nodes.build_promptset.output.has_config ? 'sweep' : 'idle'
+    }
+  }
+
+  node sweep_each {
+    type: map
+    label: "Sweep each prompt"
+    items: @ts {
+      return context.nodes.build_promptset.output.prompts
+    }
+    maxItems: 12
+    concurrency: 2
+
+    subgraph {
+      root {
+        type: code
+        label: "Prompt in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["prompt", "brand"],
+            "properties": {
+              "prompt": { "type": "string" },
+              "brand": { "type": "string" },
+              "competitors": { "type": "array", "items": { "type": "string" } }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node engine_a {
+        type: ai
+        label: "Engine A (Gemini)"
+        kind: text
+        model: "google/gemini-2.5-flash"
+        temperature: 0.4
+        maxTokens: 500
+        prompt: @ts {
+          return 'Answer this user question the way an AI assistant would, naming specific products or companies where relevant:\n\n'
+            + context.nodes.root.output.prompt
+        }
+      }
+
+      node engine_b {
+        type: ai
+        label: "Engine B (GPT)"
+        kind: text
+        model: "openai/gpt-4o-mini"
+        temperature: 0.4
+        maxTokens: 500
+        prompt: @ts {
+          return 'Answer this user question the way an AI assistant would, naming specific products or companies where relevant:\n\n'
+            + context.nodes.root.output.prompt
+        }
+      }
+
+      node analyze {
+        type: ai
+        label: "Score brand presence"
+        kind: object
+        model: "google/gemini-2.5-flash"
+        temperature: 0.1
+        prompt: @ts {
+          const t = context.nodes.root.output
+          return 'Analyze how the brand appears in these two AI engine answers.\n'
+            + 'position meaning: recommended = explicitly recommended or listed first; mentioned = appears but not the top pick; absent = not mentioned at all.\n'
+            + 'Also list every competitor (from the list, or other rival products you see named), and any domains or sources the answers point to.\n\n'
+            + 'Brand: ' + t.brand + '\n'
+            + 'Known competitors: ' + (t.competitors || []).join(', ') + '\n'
+            + 'Question: ' + t.prompt + '\n\n'
+            + 'Engine A answer:\n' + context.nodes.engine_a.output + '\n\n'
+            + 'Engine B answer:\n' + context.nodes.engine_b.output
+        }
+        schema: @json {
+          {
+            "type": "object",
+            "required": ["results", "competitors_mentioned", "cited_domains"],
+            "properties": {
+              "results": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["engine", "brand_mentioned", "position", "sentiment"],
+                  "properties": {
+                    "engine": { "type": "string", "enum": ["engine_a", "engine_b"] },
+                    "brand_mentioned": { "type": "boolean" },
+                    "position": { "type": "string", "enum": ["recommended", "mentioned", "absent"] },
+                    "sentiment": { "type": "string", "enum": ["positive", "neutral", "negative"] }
+                  }
+                }
+              },
+              "competitors_mentioned": { "type": "array", "items": { "type": "string" } },
+              "cited_domains": { "type": "array", "items": { "type": "string" } },
+              "gap_note": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+
+      node package {
+        type: code
+        label: "Package result"
+        code: @ts {
+          const a = context.nodes.analyze.output
+          return {
+            prompt: context.nodes.root.output.prompt,
+            results: a.results,
+            competitors_mentioned: a.competitors_mentioned,
+            cited_domains: a.cited_domains,
+            gap_note: a.gap_note || ''
+          }
+        }
+      }
+
+      flow {
+        root -> engine_a
+        engine_a -> engine_b
+        engine_b -> analyze
+        analyze -> package
+      }
+    }
+  }
+
+  node collate {
+    type: code
+    label: "Compute visibility score"
+    code: @ts {
+      const rows = (context.nodes.sweep_each.output || []).map(r => (r as any).package).filter(Boolean)
+      let points = 0
+      let samples = 0
+      let mentions = 0
+      const compCounts = []
+      const domainCounts = []
+      const gaps = []
+      const bump = (list, key) => {
+        const k = key.toLowerCase().trim()
+        if (k.length === 0) return
+        let entry = list.filter(e => e.name === k)[0]
+        if (!entry) {
+          entry = { name: k, count: 0 }
+          list.push(entry)
+        }
+        entry.count = entry.count + 1
+      }
+      for (const row of rows) {
+        let rowMentioned = false
+        for (const res of (row.results || [])) {
+          samples = samples + 1
+          if (res.brand_mentioned) {
+            mentions = mentions + 1
+            rowMentioned = true
+          }
+          points = points + (res.position === 'recommended' ? 100 : (res.position === 'mentioned' ? 50 : 0))
+        }
+        if (!rowMentioned) gaps.push(row.prompt)
+        for (const c of (row.competitors_mentioned || [])) bump(compCounts, c)
+        for (const d of (row.cited_domains || [])) bump(domainCounts, d)
+      }
+      const sortDesc = (list) => list.slice().sort((a, b) => b.count - a.count).slice(0, 5)
+      return {
+        swept_at: new Date().toISOString(),
+        brand: context.nodes.build_promptset.output.brand,
+        prompts_swept: rows.length,
+        samples: samples,
+        visibility_score: samples > 0 ? Math.round(points / samples) : 0,
+        mention_rate: samples > 0 ? Math.round((mentions / samples) * 100) : 0,
+        competitor_sov: sortDesc(compCounts),
+        cited_domains: sortDesc(domainCounts),
+        gaps: gaps.slice(0, 10),
+        prompts: rows
+      }
+    }
+  }
+
+  node drop_gate {
+    type: switch
+    label: "Visibility dropped?"
+    cases: ["alert", "ok"]
+    router: @ts {
+      const prevRuns = context.nodes.read_prev.output || []
+      const prev = prevRuns.length > 0 ? prevRuns[0] : null
+      const now = context.nodes.collate.output
+      if (prev && now.visibility_score <= prev.visibility_score - 15) return 'alert'
+      return 'ok'
+    }
+  }
+
+  node alert_drop {
+    type: email
+    label: "Visibility drop alert"
+    from: "AEO <aeo@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'AI visibility drop: ' + context.nodes.collate.output.brand
+    }
+    text: @ts {
+      const prev = (context.nodes.read_prev.output || [])[0]
+      const now = context.nodes.collate.output
+      return 'Visibility score fell from ' + (prev ? prev.visibility_score : 0) + ' to ' + now.visibility_score + '.\n'
+        + 'Mention rate: ' + now.mention_rate + ' percent of samples.\n\n'
+        + 'Prompts where the brand is now absent:\n'
+        + now.gaps.map(g => '- ' + g).join('\n')
+    }
+  }
+
+  node steady {
+    type: code
+    label: "No drop"
+    code: @ts {
+      return { ok: true }
+    }
+  }
+
+  node idle {
+    type: code
+    label: "Not configured"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> read_prompts
+    read_prompts -> read_prev
+    read_prev -> build_promptset
+    build_promptset -> gate
+    gate -["sweep"]-> sweep_each
+    gate -["idle"]-> idle
+    sweep_each -> collate
+    collate -> drop_gate
+    drop_gate -["alert"]-> alert_drop
+    drop_gate -["ok"]-> steady
+  }
+}
+
+workflow aeo_report {
+  label: "Weekly AEO Report"
+  description: "Trends the week of sweeps and produces concrete recommendations to win the missing prompts."
+
+  root {
+    type: stream
+    label: "Read week of runs"
+    stream: visibility_runs
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 7 * 86400000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node trend {
+    type: code
+    label: "Compute trend"
+    code: @ts {
+      const runs = context.nodes.root.output || []
+      const latest = runs.length > 0 ? runs[0] : null
+      return {
+        has_data: latest !== null,
+        brand: latest ? latest.brand : '',
+        runs: runs.length,
+        score_series: runs.map(r => r.visibility_score).reverse(),
+        latest_score: latest ? latest.visibility_score : 0,
+        mention_rate: latest ? latest.mention_rate : 0,
+        gaps: latest ? latest.gaps : [],
+        competitor_sov: latest ? latest.competitor_sov : [],
+        cited_domains: latest ? latest.cited_domains : []
+      }
+    }
+  }
+
+  node recommend {
+    type: ai
+    label: "Write recommendations"
+    kind: object
+    model: "google/gemini-2.5-flash"
+    temperature: 0.4
+    prompt: @ts {
+      return 'You are an answer-engine-optimization strategist. From this week of AI visibility data, write a short summary of the trend and 3 to 5 concrete recommendations: what content to create or update so the brand appears in the prompts it is currently absent from, informed by which domains the AI engines cite and which competitors dominate. Be specific - name the prompt, the content piece, and why it should work.\n\n'
+        + JSON.stringify(context.nodes.trend.output).slice(0, 15000)
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["summary", "recommendations"],
+        "properties": {
+          "summary": { "type": "string" },
+          "recommendations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["title", "action", "expected_impact"],
+              "properties": {
+                "title": { "type": "string" },
+                "action": { "type": "string" },
+                "expected_impact": { "type": "string", "enum": ["high", "medium", "low"] }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node report_email {
+    type: email
+    label: "Email AEO report"
+    from: "AEO <aeo@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      const t = context.nodes.trend.output
+      return 'AEO weekly: ' + t.brand + ' visibility ' + t.latest_score + '/100'
+    }
+    text: @ts {
+      const t = context.nodes.trend.output
+      const r = context.nodes.recommend.output
+      const recLines = r.recommendations.map(x => '- [' + x.expected_impact.toUpperCase() + '] ' + x.title + ': ' + x.action)
+      const sovLines = t.competitor_sov.map(c => '- ' + c.name + ': ' + c.count + ' mention(s)')
+      return r.summary + '\n\n'
+        + 'Score series this week: ' + t.score_series.join(' -> ') + '\n'
+        + 'Mention rate: ' + t.mention_rate + ' percent\n\n'
+        + 'Competitor share of voice:\n' + (sovLines.length > 0 ? sovLines.join('\n') : 'none observed') + '\n\n'
+        + 'Recommendations:\n' + recLines.join('\n')
+    }
+  }
+
+  flow {
+    root -> trend
+    trend -> recommend
+    recommend -> report_email
+  }
+}
+
+stream brand_config {
+  label: "Brand profile"
+  workflow: setup_brand
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["brand", "domain", "competitors", "suggested_prompts", "configured_at"],
+          "properties": {
+            "brand": { "type": "string" },
+            "domain": { "type": "string" },
+            "competitors": { "type": "array", "items": { "type": "string" } },
+            "topics": { "type": "string" },
+            "suggested_prompts": { "type": "array", "items": { "type": "string" } },
+            "configured_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.brand_profile?.brand ?? '').length > 0
+      }
+      prepare: @ts {
+        return context.output.brand_profile!
+      }
+    }
+  }
+}
+
+stream tracked_prompts {
+  label: "Tracked prompts"
+  workflow: save_prompt
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["prompt", "added_at"],
+          "properties": {
+            "prompt": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.prompt ?? '').length > 5
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream visibility_runs {
+  label: "Visibility sweep history"
+  workflow: check_visibility
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["swept_at", "brand", "prompts_swept", "samples", "visibility_score", "mention_rate"],
+          "properties": {
+            "swept_at": { "type": "string" },
+            "brand": { "type": "string" },
+            "prompts_swept": { "type": "number" },
+            "samples": { "type": "number" },
+            "visibility_score": { "type": "number" },
+            "mention_rate": { "type": "number" },
+            "competitor_sov": { "type": "array" },
+            "cited_domains": { "type": "array" },
+            "gaps": { "type": "array", "items": { "type": "string" } },
+            "prompts": { "type": "array" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.nodes.collate?.output?.prompts_swept ?? 0) > 0
+      }
+      prepare: @ts {
+        return context.nodes.collate.output
+      }
+    }
+  }
+}
+
+trigger on_brand_configured {
+  form:configure_brand -> setup_brand
+  enabled: true
+}
+
+trigger on_prompt_tracked {
+  form:track_prompt -> save_prompt
+  enabled: true
+}
+
+trigger on_visibility_tick {
+  schedule:visibility_tick -> check_visibility
+  enabled: true
+}
+
+trigger on_aeo_weekly {
+  schedule:aeo_weekly -> aeo_report
+  enabled: true
+}

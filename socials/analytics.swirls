@@ -1,0 +1,284 @@
+version: 1
+
+// Typefully-style analytics: every morning, pull public metrics for the
+// last 30 days of published X posts in one batched API call, compute
+// engagement, persist a snapshot, and email an AI-written digest.
+
+secret analytics_keys {
+  vars: [X_BEARER_TOKEN]
+}
+
+schedule daily_metrics {
+  label: "Daily metrics pull"
+  cron: "0 7 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow collect_metrics {
+  label: "Collect Post Metrics"
+  description: "Fetches X public metrics for recently published posts, computes engagement, and emails a daily digest."
+
+  root {
+    type: stream
+    label: "Read recent published posts"
+    stream: published_posts
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 30 * 86400000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node gather_ids {
+    type: code
+    label: "Gather X post ids"
+    code: @ts {
+      const posts = context.nodes.root.output || []
+      const withX = posts.filter(p => p.x_post_id && p.x_post_id.length > 0)
+      return {
+        has_posts: withX.length > 0,
+        ids: withX.map(p => p.x_post_id),
+        posts: withX.map(p => {
+          return {
+            x_post_id: p.x_post_id,
+            draft_id: p.draft_id,
+            content: p.text || ''
+          }
+        })
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_posts", "ids", "posts"],
+        "properties": {
+          "has_posts": { "type": "boolean" },
+          "ids": { "type": "array", "items": { "type": "string" } },
+          "posts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "x_post_id": { "type": "string" },
+                "draft_id": { "type": "string" },
+                "content": { "type": "string" }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node route {
+    type: switch
+    label: "Anything to measure?"
+    cases: ["fetch", "idle"]
+    router: @ts {
+      return context.nodes.gather_ids.output.has_posts ? 'fetch' : 'idle'
+    }
+  }
+
+  node fetch_x_metrics {
+    type: http
+    label: "Fetch X metrics"
+    description: "One batched lookup for up to 100 post ids."
+    method: "GET"
+    url: @ts {
+      const ids = context.nodes.gather_ids.output.ids.slice(0, 100)
+      return 'https://api.x.com/2/tweets?ids=' + ids.join(',') + '&tweet.fields=public_metrics,created_at'
+    }
+    headers: @ts {
+      return {
+        Authorization: 'Bearer ' + context.secrets.analytics_keys.X_BEARER_TOKEN
+      }
+    }
+    secrets: {
+      analytics_keys: [X_BEARER_TOKEN]
+    }
+    failurePolicy: { strategy: "retry", maxRetries: 2, backoffMs: 10000 }
+  }
+
+  node compute {
+    type: code
+    label: "Compute engagement"
+    code: @ts {
+      const res = context.nodes.fetch_x_metrics.output
+      const metrics = (res && res.data) ? res.data : []
+      const posts = context.nodes.gather_ids.output.posts
+      const enriched = posts.map(p => {
+        const match = metrics.filter(m => m.id === p.x_post_id)[0]
+        const pm = (match && match.public_metrics) ? match.public_metrics : {}
+        const impressions = pm.impression_count || 0
+        const likes = pm.like_count || 0
+        const reposts = pm.retweet_count || 0
+        const replies = pm.reply_count || 0
+        const rate = impressions > 0 ? (likes + reposts + replies) / impressions : 0
+        return {
+          x_post_id: p.x_post_id,
+          draft_id: p.draft_id,
+          content: p.content,
+          impressions: impressions,
+          likes: likes,
+          reposts: reposts,
+          replies: replies,
+          engagement_rate: Math.round(rate * 10000) / 10000
+        }
+      })
+      const sum = (xs) => xs.reduce((a, b) => a + b, 0)
+      const sorted = enriched.slice().sort((a, b) => b.impressions - a.impressions)
+      const rates = enriched.map(p => p.engagement_rate)
+      return {
+        snapshot_date: new Date().toISOString().slice(0, 10),
+        posts: enriched,
+        total_impressions: sum(enriched.map(p => p.impressions)),
+        total_likes: sum(enriched.map(p => p.likes)),
+        total_reposts: sum(enriched.map(p => p.reposts)),
+        total_replies: sum(enriched.map(p => p.replies)),
+        avg_engagement_rate: rates.length > 0 ? Math.round((sum(rates) / rates.length) * 10000) / 10000 : 0,
+        top_post_id: sorted.length > 0 ? sorted[0].x_post_id : ''
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["snapshot_date", "posts", "total_impressions", "total_likes", "total_reposts", "total_replies", "avg_engagement_rate", "top_post_id"],
+        "properties": {
+          "snapshot_date": { "type": "string" },
+          "posts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "x_post_id": { "type": "string" },
+                "draft_id": { "type": "string" },
+                "content": { "type": "string" },
+                "impressions": { "type": "number" },
+                "likes": { "type": "number" },
+                "reposts": { "type": "number" },
+                "replies": { "type": "number" },
+                "engagement_rate": { "type": "number" }
+              }
+            }
+          },
+          "total_impressions": { "type": "number" },
+          "total_likes": { "type": "number" },
+          "total_reposts": { "type": "number" },
+          "total_replies": { "type": "number" },
+          "avg_engagement_rate": { "type": "number" },
+          "top_post_id": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node summarize {
+    type: ai
+    label: "Write daily digest"
+    kind: text
+    model: "google/gemini-2.5-flash"
+    temperature: 0.4
+    maxTokens: 600
+    prompt: @ts {
+      const m = context.nodes.compute.output
+      return 'You write short, punchy social media performance digests.\n'
+        + 'Given the metrics JSON below, write a plain-text daily report: a two-sentence overview, the top post and why it likely worked, and one concrete suggestion for tomorrow.\n'
+        + 'No markdown, no emojis.\n\n'
+        + JSON.stringify(m)
+    }
+  }
+
+  node email_report {
+    type: email
+    label: "Email digest"
+    from: "Swirls Socials <reports@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'Social digest for ' + context.nodes.compute.output.snapshot_date
+    }
+    text: @ts {
+      const m = context.nodes.compute.output
+      const lines = m.posts.map(p => {
+        return '- ' + p.content.slice(0, 60) + ' | impressions ' + p.impressions + ' | likes ' + p.likes + ' | engagement ' + p.engagement_rate
+      })
+      return context.nodes.summarize.output
+        + '\n\n---\nPer-post metrics:\n'
+        + lines.join('\n')
+    }
+  }
+
+  node idle {
+    type: code
+    label: "Nothing to measure"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> gather_ids
+    gather_ids -> route
+    route -["fetch"]-> fetch_x_metrics
+    route -["idle"]-> idle
+    fetch_x_metrics -> compute
+    compute -> summarize
+    summarize -> email_report
+  }
+}
+
+stream post_metrics {
+  label: "Post metrics snapshots"
+  description: "Daily engagement snapshots. Read by the auto-plug graph."
+  workflow: collect_metrics
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["snapshot_date", "total_impressions", "posts"],
+          "properties": {
+            "snapshot_date": { "type": "string" },
+            "posts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "x_post_id": { "type": "string" },
+                  "draft_id": { "type": "string" },
+                  "content": { "type": "string" },
+                  "impressions": { "type": "number" },
+                  "likes": { "type": "number" },
+                  "reposts": { "type": "number" },
+                  "replies": { "type": "number" },
+                  "engagement_rate": { "type": "number" }
+                }
+              }
+            },
+            "total_impressions": { "type": "number" },
+            "total_likes": { "type": "number" },
+            "total_reposts": { "type": "number" },
+            "total_replies": { "type": "number" },
+            "avg_engagement_rate": { "type": "number" },
+            "top_post_id": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return Boolean(context.nodes.compute?.output)
+      }
+      prepare: @ts {
+        return context.nodes.compute.output
+      }
+    }
+  }
+}
+
+trigger on_daily_metrics {
+  schedule:daily_metrics -> collect_metrics
+  enabled: true
+}

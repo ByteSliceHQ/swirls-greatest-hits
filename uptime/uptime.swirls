@@ -1,0 +1,494 @@
+version: 1
+
+// A cover of UptimeRobot / Pingdom: register URLs via a form, probe them
+// every 5 minutes, alert on state TRANSITIONS only (down and recovery),
+// and email a daily SLA report. State lives in streams.
+
+form add_monitor {
+  label: "Add Monitor"
+  description: "Register a URL to probe every 5 minutes."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "title": "URL to monitor" },
+        "name": { "type": "string", "title": "Display name" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule check_tick {
+  label: "Probe tick"
+  cron: "*/5 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+schedule daily_uptime {
+  label: "Daily SLA report"
+  cron: "0 8 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow register_monitor {
+  label: "Register Monitor"
+
+  root {
+    type: code
+    label: "Normalize monitor"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": { "type": "string" },
+          "name": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["url", "name", "added_at"],
+        "properties": {
+          "url": { "type": "string" },
+          "name": { "type": "string" },
+          "added_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      const url = (input.url || '').trim()
+      return {
+        url: url,
+        name: input.name || url,
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow run_checks {
+  label: "Run Uptime Checks"
+  description: "Probes every monitor, compares with the last known state, and alerts on transitions."
+
+  root {
+    type: stream
+    label: "Read monitors"
+    stream: monitors
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_state {
+    type: stream
+    label: "Read last state"
+    stream: monitor_state
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node dedupe {
+    type: code
+    label: "Unique monitors"
+    code: @ts {
+      const entries = context.nodes.root.output || []
+      const unique = entries.filter((e, i, arr) => arr.map(x => x.url).indexOf(e.url) === i)
+      return { targets: unique.slice(0, 25) }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["targets"],
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": { "type": "string" },
+                "name": { "type": "string" }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node probe_each {
+    type: map
+    label: "Probe each monitor"
+    items: @ts {
+      return context.nodes.dedupe.output.targets
+    }
+    maxItems: 25
+    concurrency: 5
+
+    subgraph {
+      root {
+        type: code
+        label: "Target in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+              "url": { "type": "string" },
+              "name": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node check {
+        type: http
+        label: "Probe URL"
+        method: "GET"
+        url: @ts {
+          return context.nodes.root.output.url
+        }
+        failurePolicy: { strategy: "fallback", fallbackValue: { probe_failed: true } }
+      }
+
+      node verdict {
+        type: code
+        label: "Up or down"
+        code: @ts {
+          const res = context.nodes.check.output as any
+          const down = Boolean(res && res.probe_failed === true)
+          return {
+            url: context.nodes.root.output.url,
+            name: context.nodes.root.output.name || context.nodes.root.output.url,
+            up: !down,
+            checked_at: new Date().toISOString()
+          }
+        }
+      }
+
+      flow {
+        root -> check
+        check -> verdict
+      }
+    }
+  }
+
+  node compare {
+    type: code
+    label: "Detect transitions"
+    code: @ts {
+      const results = (context.nodes.probe_each.output || []).map(r => (r as any).verdict).filter(Boolean)
+      const prevRecords = context.nodes.read_state.output || []
+      const baseline = prevRecords.length > 0 ? prevRecords[0] : null
+      const transitions = []
+      for (const r of results) {
+        const prev = baseline ? (baseline.states || []).filter(s => s.url === r.url)[0] : null
+        if (prev && prev.up !== r.up) {
+          transitions.push({
+            name: r.name,
+            url: r.url,
+            change: r.up ? 'recovered' : 'down',
+            at: r.checked_at
+          })
+        }
+        if (!prev && !r.up) {
+          transitions.push({ name: r.name, url: r.url, change: 'down', at: r.checked_at })
+        }
+      }
+      return {
+        states: results,
+        transitions: transitions,
+        has_transitions: transitions.length > 0,
+        checked: results.length
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["states", "transitions", "has_transitions", "checked"],
+        "properties": {
+          "states": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": { "type": "string" },
+                "name": { "type": "string" },
+                "up": { "type": "boolean" },
+                "checked_at": { "type": "string" }
+              }
+            }
+          },
+          "transitions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "url": { "type": "string" },
+                "change": { "type": "string" },
+                "at": { "type": "string" }
+              }
+            }
+          },
+          "has_transitions": { "type": "boolean" },
+          "checked": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anything changed?"
+    cases: ["notify", "quiet"]
+    router: @ts {
+      return context.nodes.compare.output.has_transitions ? 'notify' : 'quiet'
+    }
+  }
+
+  node notify_email {
+    type: email
+    label: "Alert"
+    from: "Uptime <uptime@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      const t = context.nodes.compare.output.transitions
+      const downs = t.filter(x => x.change === 'down').length
+      return downs > 0 ? ('DOWN: ' + downs + ' monitor(s)') : 'Recovered: all clear'
+    }
+    text: @ts {
+      const lines = context.nodes.compare.output.transitions.map(t => {
+        return '- ' + (t.change === 'down' ? 'DOWN' : 'RECOVERED') + ': ' + t.name + ' (' + t.url + ') at ' + t.at
+      })
+      return lines.join('\n')
+    }
+  }
+
+  node quiet {
+    type: code
+    label: "No change"
+    code: @ts {
+      return { quiet: true }
+    }
+  }
+
+  flow {
+    root -> read_state
+    read_state -> dedupe
+    dedupe -> probe_each
+    probe_each -> compare
+    compare -> gate
+    gate -["notify"]-> notify_email
+    gate -["quiet"]-> quiet
+  }
+}
+
+workflow uptime_report {
+  label: "Daily SLA Report"
+  description: "Computes 24h uptime percent per monitor from the state history."
+
+  root {
+    type: stream
+    label: "Read 24h of states"
+    stream: monitor_state
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 86400000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node tally {
+    type: code
+    label: "Compute uptime"
+    code: @ts {
+      const runs = context.nodes.root.output || []
+      const byUrl = []
+      for (const run of runs) {
+        for (const s of (run.states || [])) {
+          let entry = byUrl.filter(e => e.url === s.url)[0]
+          if (!entry) {
+            entry = { url: s.url, name: s.name, checks: 0, up: 0 }
+            byUrl.push(entry)
+          }
+          entry.checks = entry.checks + 1
+          if (s.up) entry.up = entry.up + 1
+        }
+      }
+      const report = byUrl.map(e => {
+        return {
+          name: e.name,
+          url: e.url,
+          checks: e.checks,
+          uptime_pct: e.checks > 0 ? Math.round((e.up / e.checks) * 10000) / 100 : 0
+        }
+      })
+      return { report: report, monitors: report.length }
+    }
+  }
+
+  node report_email {
+    type: email
+    label: "Email SLA report"
+    from: "Uptime <uptime@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'Daily uptime report: ' + context.nodes.tally.output.monitors + ' monitor(s)'
+    }
+    text: @ts {
+      const lines = context.nodes.tally.output.report.map(r => {
+        return '- ' + r.name + ': ' + r.uptime_pct + ' percent over ' + r.checks + ' checks'
+      })
+      return lines.length > 0 ? lines.join('\n') : 'No checks recorded in the last 24 hours.'
+    }
+  }
+
+  flow {
+    root -> tally
+    tally -> report_email
+  }
+}
+
+stream monitors {
+  label: "Monitors"
+  workflow: register_monitor
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["url", "name", "added_at"],
+          "properties": {
+            "url": { "type": "string" },
+            "name": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.url ?? '').indexOf('http') === 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream monitor_state {
+  label: "Monitor state history"
+  workflow: run_checks
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["states", "checked_at"],
+          "properties": {
+            "states": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "url": { "type": "string" },
+                  "name": { "type": "string" },
+                  "up": { "type": "boolean" },
+                  "checked_at": { "type": "string" }
+                }
+              }
+            },
+            "checked_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.nodes.compare?.output?.checked ?? 0) > 0
+      }
+      prepare: @ts {
+        return {
+          states: context.nodes.compare.output.states,
+          checked_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+stream incidents {
+  label: "Incident log"
+  workflow: run_checks
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["transitions", "logged_at"],
+          "properties": {
+            "transitions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string" },
+                  "url": { "type": "string" },
+                  "change": { "type": "string" },
+                  "at": { "type": "string" }
+                }
+              }
+            },
+            "logged_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.compare?.output?.has_transitions === true
+      }
+      prepare: @ts {
+        return {
+          transitions: context.nodes.compare.output.transitions,
+          logged_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_monitor_added {
+  form:add_monitor -> register_monitor
+  enabled: true
+}
+
+trigger on_check_tick {
+  schedule:check_tick -> run_checks
+  enabled: true
+}
+
+trigger on_daily_uptime {
+  schedule:daily_uptime -> uptime_report
+  enabled: true
+}

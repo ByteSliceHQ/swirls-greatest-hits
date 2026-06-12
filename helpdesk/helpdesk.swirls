@@ -1,0 +1,451 @@
+version: 1
+
+// Intercom-lite: tickets arrive via a token-verified webhook, a
+// KB-grounded agent (tools: knowledge base search, requester history)
+// drafts the answer, uncertain or hostile tickets escalate to a human,
+// and every outbound reply is human-approved and carries a CSAT link
+// that feeds the pulse/ NPS pipeline.
+
+secret helpdesk_keys {
+  vars: [TICKET_TOKEN, OPENROUTER_API_KEY]
+}
+
+webhook new_ticket {
+  label: "Ticket Intake"
+  enabled: true
+  secret: helpdesk_keys.TICKET_TOKEN
+  header: "X-Ticket-Token"
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["from_email", "body"],
+      "properties": {
+        "from_email": { "type": "string" },
+        "subject": { "type": "string" },
+        "body": { "type": "string" }
+      },
+      "additionalProperties": true
+    }
+  }
+}
+
+form add_kb_article {
+  label: "Add KB Article"
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["title", "content"],
+      "properties": {
+        "title": { "type": "string", "title": "Title" },
+        "content": { "type": "string", "title": "Content" },
+        "tags": { "type": "string", "title": "Tags (comma separated)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+workflow save_kb {
+  label: "Save KB Article"
+
+  root {
+    type: code
+    label: "Normalize article"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["title", "content"],
+        "properties": {
+          "title": { "type": "string" },
+          "content": { "type": "string" },
+          "tags": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        title: (context.nodes.root.input.title || '').trim(),
+        content: (context.nodes.root.input.content || '').trim(),
+        tags: (context.nodes.root.input.tags || '').toLowerCase(),
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow lookup_kb {
+  label: "KB Search Tool"
+  description: "Tool: keyword search over the knowledge base."
+
+  root {
+    type: code
+    label: "Query in"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return { query: (context.nodes.root.input.query || '').toLowerCase() }
+    }
+  }
+
+  node read_kb {
+    type: stream
+    label: "Read KB"
+    stream: kb_articles
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node rank {
+    type: code
+    label: "Rank matches"
+    code: @ts {
+      const q = context.nodes.root.output.query
+      const words = q.split(' ').filter(w => w.length > 2)
+      const articles = context.nodes.read_kb.output || []
+      const scored = articles.map(a => {
+        const hay = (a.title + ' ' + a.content + ' ' + a.tags).toLowerCase()
+        const score = words.filter(w => hay.indexOf(w) >= 0).length
+        return { title: a.title, content: a.content, score: score }
+      })
+      const top = scored.filter(a => a.score > 0).sort((a, b) => b.score - a.score).slice(0, 3)
+      return {
+        found: top.length,
+        articles: JSON.stringify(top).slice(0, 8000)
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["found", "articles"],
+        "properties": {
+          "found": { "type": "number" },
+          "articles": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  flow {
+    root -> read_kb
+    read_kb -> rank
+  }
+}
+
+workflow requester_history {
+  label: "Requester History Tool"
+  description: "Tool: past tickets from the same email."
+
+  root {
+    type: code
+    label: "Email in"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return { email: (context.nodes.root.input.email || '').toLowerCase() }
+    }
+  }
+
+  node read_history {
+    type: stream
+    label: "Read ticket log"
+    stream: ticket_log
+    version: v1
+    filter: @ts {
+      return { from_email: { eq: context.nodes.root.output.email } }
+    }
+  }
+
+  node summarize_history {
+    type: code
+    label: "Summarize history"
+    code: @ts {
+      const rows = (context.nodes.read_history.output || []).slice(0, 5)
+      return {
+        past_tickets: rows.length,
+        history: JSON.stringify(rows.map(r => ({ subject: r.subject, resolution: r.resolution, at: r.handled_at }))).slice(0, 4000)
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["past_tickets", "history"],
+        "properties": {
+          "past_tickets": { "type": "number" },
+          "history": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  flow {
+    root -> read_history
+    read_history -> summarize_history
+  }
+}
+
+agent support_brain {
+  label: "Support Agent"
+  description: "KB-grounded support answerer."
+  provider: openrouter
+  model: "google/gemini-2.5-flash"
+  secrets: helpdesk_keys
+  maxSteps: 6
+  temperature: 0.3
+  tools: [lookup_kb, requester_history]
+
+  system: @ts {
+    return [
+      'You are a support agent. Ground every answer in the knowledge base: always call lookup_kb first with good search terms, and requester_history when prior context would help.',
+      'If the KB does not cover the question, the customer is angry, or the issue involves billing disputes, security, or data loss: respond with exactly ESCALATE: followed by a one-line reason.',
+      'Otherwise write the reply email body only: warm, plain text, concrete steps, no placeholders, sign off as the Support Team.'
+    ].join('\n')
+  }
+}
+
+workflow handle_ticket {
+  label: "Handle Ticket"
+  description: "Agent drafts a KB-grounded reply; uncertain tickets escalate; replies are human-approved and carry a CSAT link."
+
+  root {
+    type: code
+    label: "Normalize ticket"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["from_email", "body"],
+        "properties": {
+          "from_email": { "type": "string" },
+          "subject": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["from_email", "subject", "body"],
+        "properties": {
+          "from_email": { "type": "string" },
+          "subject": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      return {
+        from_email: (input.from_email || '').toLowerCase().trim(),
+        subject: input.subject || 'Support request',
+        body: (input.body || '').trim()
+      }
+    }
+  }
+
+  node draft {
+    type: agent
+    label: "Agent drafts reply"
+    agent: support_brain
+    prompt: @ts {
+      const t = context.nodes.root.output
+      return 'New ticket.\nFrom: ' + t.from_email + '\nSubject: ' + t.subject + '\n\n' + t.body
+    }
+  }
+
+  node triage {
+    type: switch
+    label: "Escalate or reply"
+    cases: ["escalate", "reply"]
+    router: @ts {
+      const out = '' + context.nodes.draft.output
+      return out.trim().indexOf('ESCALATE:') === 0 ? 'escalate' : 'reply'
+    }
+  }
+
+  node escalate {
+    type: email
+    label: "Escalate to human"
+    from: "Helpdesk <helpdesk@example.com>"
+    to: "support-team@example.com"
+    subject: @ts {
+      return 'ESCALATED: ' + context.nodes.root.output.subject
+    }
+    text: @ts {
+      const t = context.nodes.root.output
+      return ('' + context.nodes.draft.output) + '\n\n---\nFrom: ' + t.from_email + '\nSubject: ' + t.subject + '\n\n' + t.body
+    }
+  }
+
+  node proposed_reply {
+    type: code
+    label: "Proposed reply"
+    code: @ts {
+      return {
+        to: context.nodes.root.output.from_email,
+        subject: 'Re: ' + context.nodes.root.output.subject,
+        body: '' + context.nodes.draft.output
+      }
+    }
+    review: {
+      enabled: true
+      title: "Approve support reply"
+      description: "Sent verbatim on approval. Use the override to edit."
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["approved"],
+          "properties": {
+            "approved": { "type": "boolean", "title": "Send" },
+            "body_override": { "type": "string", "title": "Edited reply" }
+          },
+          "additionalProperties": false
+        }
+      }
+      actions: [
+        { id: "approve", label: "Send it", outcome: "approve" },
+        { id: "reject", label: "Drop it", outcome: "reject" }
+      ]
+    }
+  }
+
+  node send_gate {
+    type: switch
+    label: "Approved?"
+    cases: ["send", "drop"]
+    router: @ts {
+      return context.reviews.proposed_reply?.approved === true ? 'send' : 'drop'
+    }
+  }
+
+  node send_reply {
+    type: email
+    label: "Send reply"
+    from: "Support <support@example.com>"
+    to: @ts {
+      return context.nodes.proposed_reply.output.to
+    }
+    subject: @ts {
+      return context.nodes.proposed_reply.output.subject
+    }
+    text: @ts {
+      const edited = context.reviews.proposed_reply?.body_override || ''
+      const body = edited.length > 0 ? edited : context.nodes.proposed_reply.output.body
+      return body + '\n\n--\nHow did we do? 30 seconds: https://example.com/forms/nps_survey'
+    }
+  }
+
+  node drop {
+    type: code
+    label: "Dropped"
+    code: @ts {
+      return { dropped: true }
+    }
+  }
+
+  flow {
+    root -> draft
+    draft -> triage
+    triage -["escalate"]-> escalate
+    triage -["reply"]-> proposed_reply
+    proposed_reply -> send_gate
+    send_gate -["send"]-> send_reply
+    send_gate -["drop"]-> drop
+  }
+}
+
+stream kb_articles {
+  label: "Knowledge base"
+  workflow: save_kb
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["title", "content", "tags", "added_at"],
+          "properties": {
+            "title": { "type": "string" },
+            "content": { "type": "string" },
+            "tags": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.title ?? '').length > 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream ticket_log {
+  label: "Ticket log"
+  workflow: handle_ticket
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["from_email", "subject", "resolution", "handled_at"],
+          "properties": {
+            "from_email": { "type": "string" },
+            "subject": { "type": "string" },
+            "resolution": { "type": "string", "enum": ["replied", "escalated", "dropped"] },
+            "handled_at": { "type": "string" }
+          }
+        }
+      }
+      prepare: @ts {
+        const t = context.nodes.root.output
+        const resolution = context.output.escalate
+          ? 'escalated'
+          : (context.output.send_reply ? 'replied' : 'dropped')
+        return {
+          from_email: t.from_email,
+          subject: t.subject,
+          resolution: resolution,
+          handled_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_ticket {
+  webhook:new_ticket -> handle_ticket
+  enabled: true
+}
+
+trigger on_kb_added {
+  form:add_kb_article -> save_kb
+  enabled: true
+}

@@ -1,0 +1,357 @@
+version: 1
+
+// A Zapier-style hub, covered in Swirls: ONE inbound webhook URL for everything.
+// Events are normalized, routed by type, and fanned out onto topic
+// streams (leads, payments, support). Every event also lands in
+// event_log, which is the task history. Downstream zaps consume the
+// topic streams independently - add a new zap without touching this file.
+
+secret router_keys {
+  vars: [INBOUND_TOKEN]
+}
+
+webhook inbound_event {
+  label: "Inbound Event"
+  description: "Catch-all event intake. Point any app at this URL with an X-Inbound-Token header."
+  enabled: true
+  secret: router_keys.INBOUND_TOKEN
+  header: "X-Inbound-Token"
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["event_type"],
+      "properties": {
+        "event_type": { "type": "string" },
+        "source": { "type": "string" },
+        "payload": { "type": "object" }
+      },
+      "additionalProperties": true
+    }
+  }
+}
+
+workflow route_event {
+  label: "Route Inbound Event"
+  description: "Normalizes an inbound event, stamps an id, and routes it to the right topic branch."
+
+  root {
+    type: code
+    label: "Normalize envelope"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["event_type"],
+        "properties": {
+          "event_type": { "type": "string" },
+          "source": { "type": "string" },
+          "payload": { "type": "object" }
+        },
+        "additionalProperties": true
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["event_id", "event_type", "source", "payload", "received_at"],
+        "properties": {
+          "event_id": { "type": "string" },
+          "event_type": { "type": "string" },
+          "source": { "type": "string" },
+          "payload": { "type": "object" },
+          "received_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      const eventId = 'evt_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1000000).toString(36)
+      return {
+        event_id: eventId,
+        event_type: (input.event_type || '').toLowerCase().trim(),
+        source: input.source || 'unknown',
+        payload: input.payload || {},
+        received_at: new Date().toISOString()
+      }
+    }
+  }
+
+  node classify {
+    type: switch
+    label: "Route by event type"
+    cases: ["lead", "payment", "support", "other"]
+    router: @ts {
+      const t = context.nodes.root.output.event_type
+      const leadTypes = ['lead', 'contact', 'signup', 'form_submission', 'demo_request']
+      const paymentTypes = ['payment', 'invoice', 'charge', 'subscription', 'refund']
+      const supportTypes = ['support', 'ticket', 'message', 'complaint', 'feedback']
+      if (leadTypes.indexOf(t) >= 0) return 'lead'
+      if (paymentTypes.indexOf(t) >= 0) return 'payment'
+      if (supportTypes.indexOf(t) >= 0) return 'support'
+      return 'other'
+    }
+  }
+
+  node lead_branch {
+    type: code
+    label: "Shape lead record"
+    code: @ts {
+      const r = context.nodes.root.output
+      const p = r.payload as any
+      return {
+        event_id: r.event_id,
+        email: p.email || p.work_email || '',
+        name: p.name || p.full_name || '',
+        company: p.company || p.organization || '',
+        website: p.website || p.company_website || '',
+        message: p.message || p.notes || '',
+        received_at: r.received_at
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["event_id", "email", "name", "company", "website", "message", "received_at"],
+        "properties": {
+          "event_id": { "type": "string" },
+          "email": { "type": "string" },
+          "name": { "type": "string" },
+          "company": { "type": "string" },
+          "website": { "type": "string" },
+          "message": { "type": "string" },
+          "received_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node payment_branch {
+    type: code
+    label: "Shape payment record"
+    code: @ts {
+      const r = context.nodes.root.output
+      const p = r.payload as any
+      const raw = String(p.status || p.kind || p.outcome || '').toLowerCase()
+      const kind = raw.indexOf('fail') >= 0
+        ? 'failed'
+        : (raw.indexOf('succe') >= 0 || raw === 'paid' ? 'succeeded' : 'other')
+      return {
+        event_id: r.event_id,
+        kind: kind,
+        amount: Number(p.amount || 0),
+        currency: p.currency || 'usd',
+        customer_email: p.customer_email || p.email || '',
+        customer_name: p.customer_name || p.name || '',
+        received_at: r.received_at
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["event_id", "kind", "amount", "currency", "customer_email", "customer_name", "received_at"],
+        "properties": {
+          "event_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["succeeded", "failed", "other"] },
+          "amount": { "type": "number" },
+          "currency": { "type": "string" },
+          "customer_email": { "type": "string" },
+          "customer_name": { "type": "string" },
+          "received_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node support_branch {
+    type: code
+    label: "Shape support record"
+    code: @ts {
+      const r = context.nodes.root.output
+      const p = r.payload as any
+      return {
+        event_id: r.event_id,
+        from_email: p.from_email || p.email || '',
+        subject: p.subject || 'Support request',
+        body: p.body || p.message || '',
+        received_at: r.received_at
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["event_id", "from_email", "subject", "body", "received_at"],
+        "properties": {
+          "event_id": { "type": "string" },
+          "from_email": { "type": "string" },
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "received_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node other_branch {
+    type: code
+    label: "Unrecognized event"
+    code: @ts {
+      const r = context.nodes.root.output
+      return { event_id: r.event_id, event_type: r.event_type, received_at: r.received_at }
+    }
+  }
+
+  flow {
+    root -> classify
+    classify -["lead"]-> lead_branch
+    classify -["payment"]-> payment_branch
+    classify -["support"]-> support_branch
+    classify -["other"]-> other_branch
+  }
+}
+
+stream event_log {
+  label: "Event log"
+  description: "Every inbound event with its routing decision. This is the task history."
+  workflow: route_event
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["event_id", "event_type", "source", "route", "received_at"],
+          "properties": {
+            "event_id": { "type": "string" },
+            "event_type": { "type": "string" },
+            "source": { "type": "string" },
+            "route": { "type": "string", "enum": ["lead", "payment", "support", "other"] },
+            "payload": { "type": "object" },
+            "received_at": { "type": "string" }
+          }
+        }
+      }
+      prepare: @ts {
+        const r = context.nodes.root.output
+        const route = context.output.lead_branch
+          ? 'lead'
+          : (context.output.payment_branch
+            ? 'payment'
+            : (context.output.support_branch ? 'support' : 'other'))
+        return {
+          event_id: r.event_id,
+          event_type: r.event_type,
+          source: r.source,
+          route: route,
+          payload: r.payload,
+          received_at: r.received_at
+        }
+      }
+    }
+  }
+}
+
+stream lead_events {
+  label: "Lead events"
+  description: "Topic stream consumed by zap_leads."
+  workflow: route_event
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["event_id", "email", "name", "company", "website", "message", "received_at"],
+          "properties": {
+            "event_id": { "type": "string" },
+            "email": { "type": "string" },
+            "name": { "type": "string" },
+            "company": { "type": "string" },
+            "website": { "type": "string" },
+            "message": { "type": "string" },
+            "received_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return Boolean(context.output.lead_branch)
+      }
+      prepare: @ts {
+        return context.output.lead_branch!
+      }
+    }
+  }
+}
+
+stream payment_events {
+  label: "Payment events"
+  description: "Topic stream consumed by zap_payments."
+  workflow: route_event
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["event_id", "kind", "amount", "currency", "customer_email", "customer_name", "received_at"],
+          "properties": {
+            "event_id": { "type": "string" },
+            "kind": { "type": "string", "enum": ["succeeded", "failed", "other"] },
+            "amount": { "type": "number" },
+            "currency": { "type": "string" },
+            "customer_email": { "type": "string" },
+            "customer_name": { "type": "string" },
+            "received_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return Boolean(context.output.payment_branch)
+      }
+      prepare: @ts {
+        return context.output.payment_branch!
+      }
+    }
+  }
+}
+
+stream support_events {
+  label: "Support events"
+  description: "Topic stream consumed by zap_support."
+  workflow: route_event
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["event_id", "from_email", "subject", "body", "received_at"],
+          "properties": {
+            "event_id": { "type": "string" },
+            "from_email": { "type": "string" },
+            "subject": { "type": "string" },
+            "body": { "type": "string" },
+            "received_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return Boolean(context.output.support_branch)
+      }
+      prepare: @ts {
+        return context.output.support_branch!
+      }
+    }
+  }
+}
+
+trigger on_inbound_event {
+  webhook:inbound_event -> route_event
+  enabled: true
+}

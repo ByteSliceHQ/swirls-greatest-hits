@@ -1,0 +1,264 @@
+version: 1
+
+// Zap: new lead -> AI qualification -> hot leads alert sales instantly.
+// Polls the lead_events topic stream every 5 minutes and processes EVERY
+// new lead in the batch with a map node (Zapier would bill each one as
+// a task). Processed ids are logged so a lead is handled exactly once.
+
+schedule lead_tick {
+  label: "Lead zap tick"
+  cron: "*/5 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow process_leads {
+  label: "Qualify New Leads"
+  description: "Scores every new lead with AI and emails sales about the hot ones."
+
+  root {
+    type: stream
+    label: "Read lead topic"
+    stream: lead_events
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_done {
+    type: stream
+    label: "Read processed log"
+    stream: processed_leads
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node pick_new {
+    type: code
+    label: "Select unprocessed leads"
+    code: @ts {
+      const leads = context.nodes.root.output || []
+      const runs = context.nodes.read_done.output || []
+      const doneIds = runs.flatMap(r => r.event_ids || [])
+      const fresh = leads.filter(l => doneIds.indexOf(l.event_id) < 0)
+      // Stream reads come newest first; process oldest first, cap the batch.
+      const batch = fresh.slice().reverse().slice(0, 10)
+      return {
+        has_new: batch.length > 0,
+        leads: batch,
+        event_ids: batch.map(l => l.event_id)
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_new", "leads", "event_ids"],
+        "properties": {
+          "has_new": { "type": "boolean" },
+          "leads": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "event_id": { "type": "string" },
+                "email": { "type": "string" },
+                "name": { "type": "string" },
+                "company": { "type": "string" },
+                "website": { "type": "string" },
+                "message": { "type": "string" },
+                "received_at": { "type": "string" }
+              }
+            }
+          },
+          "event_ids": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node handle_each {
+    type: map
+    label: "Qualify each lead"
+    items: @ts {
+      return context.nodes.pick_new.output.leads
+    }
+    maxItems: 10
+    concurrency: 2
+
+    subgraph {
+      root {
+        type: code
+        label: "Lead in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["event_id", "email"],
+            "properties": {
+              "event_id": { "type": "string" },
+              "email": { "type": "string" },
+              "name": { "type": "string" },
+              "company": { "type": "string" },
+              "website": { "type": "string" },
+              "message": { "type": "string" },
+              "received_at": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node score {
+        type: ai
+        label: "Score lead"
+        kind: object
+        model: "google/gemini-2.5-flash"
+        temperature: 0.2
+        prompt: @ts {
+          const l = context.nodes.root.output
+          return 'You qualify inbound B2B leads. Score this lead from 0 to 100 and assign a tier.\n'
+            + 'hot = clear buying intent or a named company with a real use case. warm = plausible interest. cold = vague, personal email with no context, or spam.\n\n'
+            + 'Name: ' + (l.name || 'unknown') + '\n'
+            + 'Email: ' + l.email + '\n'
+            + 'Company: ' + (l.company || 'unknown') + '\n'
+            + 'Website: ' + (l.website || 'none') + '\n'
+            + 'Message: ' + (l.message || 'none')
+        }
+        schema: @json {
+          {
+            "type": "object",
+            "required": ["score", "tier", "reason"],
+            "properties": {
+              "score": { "type": "number" },
+              "tier": { "type": "string", "enum": ["hot", "warm", "cold"] },
+              "reason": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+
+      node decide {
+        type: switch
+        label: "Hot or not"
+        cases: ["notify", "log"]
+        router: @ts {
+          return context.nodes.score.output.tier === 'hot' ? 'notify' : 'log'
+        }
+      }
+
+      node notify_sales {
+        type: email
+        label: "Alert sales"
+        from: "Swirls Zaps <zaps@example.com>"
+        to: "sales@example.com"
+        subject: @ts {
+          const l = context.nodes.root.output
+          return 'Hot lead: ' + (l.company || l.email)
+        }
+        text: @ts {
+          const l = context.nodes.root.output
+          const s = context.nodes.score.output
+          return 'Score ' + s.score + ' (' + s.tier + ')\n'
+            + 'Why: ' + s.reason + '\n\n'
+            + 'Name: ' + (l.name || 'unknown') + '\n'
+            + 'Email: ' + l.email + '\n'
+            + 'Company: ' + (l.company || 'unknown') + '\n'
+            + 'Website: ' + (l.website || 'none') + '\n'
+            + 'Message: ' + (l.message || 'none') + '\n'
+            + 'Received: ' + l.received_at
+        }
+      }
+
+      node log_only {
+        type: code
+        label: "Log only"
+        code: @ts {
+          const s = context.nodes.score.output
+          return { tier: s.tier, score: s.score }
+        }
+      }
+
+      flow {
+        root -> score
+        score -> decide
+        decide -["notify"]-> notify_sales
+        decide -["log"]-> log_only
+      }
+    }
+  }
+
+  node tally_run {
+    type: code
+    label: "Tally run"
+    code: @ts {
+      const rows = context.nodes.handle_each.output || []
+      const picked = context.nodes.pick_new.output
+      const hot = rows.filter(r => 'notify_sales' in r).length
+      return {
+        event_ids: picked.event_ids,
+        hot_count: hot,
+        processed_at: new Date().toISOString()
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["event_ids", "hot_count", "processed_at"],
+        "properties": {
+          "event_ids": { "type": "array", "items": { "type": "string" } },
+          "hot_count": { "type": "number" },
+          "processed_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  flow {
+    root -> read_done
+    read_done -> pick_new
+    pick_new -> handle_each
+    handle_each -> tally_run
+  }
+}
+
+stream processed_leads {
+  label: "Processed leads"
+  description: "Which lead events have been handled, so each is qualified exactly once."
+  workflow: process_leads
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["event_ids", "hot_count", "processed_at"],
+          "properties": {
+            "event_ids": { "type": "array", "items": { "type": "string" } },
+            "hot_count": { "type": "number" },
+            "processed_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.pick_new?.output?.has_new === true
+      }
+      prepare: @ts {
+        return context.output.tally_run!
+      }
+    }
+  }
+}
+
+trigger on_lead_tick {
+  schedule:lead_tick -> process_leads
+  enabled: true
+}

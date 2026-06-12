@@ -1,0 +1,214 @@
+version: 1
+
+// Typefully-style composer: write a draft once, let AI polish it into an
+// X thread plus a LinkedIn variant, then approve it into the publish queue
+// via a human-in-the-loop review.
+
+form draft_composer {
+  label: "Compose Draft"
+  description: "Write a post once. AI polishes it into an X thread and a LinkedIn variant, then a human approves it into the publish queue."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["content"],
+      "properties": {
+        "content": { "type": "string", "title": "Draft content" },
+        "platforms": {
+          "type": "array",
+          "title": "Platforms",
+          "items": { "type": "string", "enum": ["x", "linkedin"] },
+          "default": ["x"]
+        },
+        "scheduled_at": { "type": "string", "title": "Schedule at (ISO 8601, leave empty for next queue slot)" },
+        "split_thread": { "type": "boolean", "title": "Split into a thread", "default": false }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+workflow compose_draft {
+  label: "Compose Draft"
+  description: "Normalizes a submitted draft, polishes it with AI, and gates it behind a human review before it enters the publish queue."
+
+  root {
+    type: code
+    label: "Normalize input"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "content": { "type": "string" },
+          "platforms": { "type": "array", "items": { "type": "string", "enum": ["x", "linkedin"] } },
+          "scheduled_at": { "type": "string" },
+          "split_thread": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["content", "platforms", "scheduled_at", "split_thread"],
+        "properties": {
+          "content": { "type": "string" },
+          "platforms": { "type": "array", "items": { "type": "string", "enum": ["x", "linkedin"] } },
+          "scheduled_at": { "type": "string" },
+          "split_thread": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      const platforms = (input.platforms && input.platforms.length > 0) ? input.platforms : ['x']
+      return {
+        content: (input.content || '').trim(),
+        platforms: platforms,
+        scheduled_at: input.scheduled_at || '',
+        split_thread: input.split_thread === true
+      }
+    }
+  }
+
+  node enhance {
+    type: ai
+    label: "AI polish"
+    description: "Polishes the draft into an X thread and a LinkedIn variant, like Typefully AI rewrites."
+    kind: object
+    model: "google/gemini-2.5-flash"
+    temperature: 0.7
+    prompt: @ts {
+      const d = context.nodes.root.output
+      const threadRule = d.split_thread
+        ? 'Split the content into a thread of 2 to 6 posts. Each post must be 280 characters or fewer. Make the first post a strong hook.'
+        : 'Keep it as a single post of 280 characters or fewer. Return it as a one-element thread array.'
+      return 'You are a social media editor. Polish the draft below without changing its meaning or voice.\n'
+        + threadRule + '\n'
+        + 'Also write a LinkedIn variant of the same idea: slightly longer, professional but human tone, short paragraphs, no hashtag spam.\n'
+        + 'Add brief improvement notes describing what you changed.\n\n'
+        + 'Draft:\n' + d.content
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["thread", "linkedin_post"],
+        "properties": {
+          "thread": { "type": "array", "items": { "type": "string" } },
+          "linkedin_post": { "type": "string" },
+          "improvement_notes": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node assemble {
+    type: code
+    label: "Assemble draft"
+    description: "Builds the final draft record and pauses for human approval."
+    code: @ts {
+      const base = context.nodes.root.output
+      const polished = context.nodes.enhance.output
+      const draftId = 'draft_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1000000).toString(36)
+      return {
+        draft_id: draftId,
+        original: base.content,
+        thread: polished.thread,
+        linkedin_post: polished.linkedin_post,
+        platforms: base.platforms,
+        scheduled_at: base.scheduled_at,
+        notes: polished.improvement_notes || ''
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["draft_id", "original", "thread", "linkedin_post", "platforms", "scheduled_at"],
+        "properties": {
+          "draft_id": { "type": "string" },
+          "original": { "type": "string" },
+          "thread": { "type": "array", "items": { "type": "string" } },
+          "linkedin_post": { "type": "string" },
+          "platforms": { "type": "array", "items": { "type": "string", "enum": ["x", "linkedin"] } },
+          "scheduled_at": { "type": "string" },
+          "notes": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    review: {
+      enabled: true
+      title: "Review draft before it enters the queue"
+      description: "Approve to queue this draft for publishing, or reject it."
+      content: "Check the polished thread and the LinkedIn variant. Approved drafts are picked up by the publisher on the next queue tick."
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["approved"],
+          "properties": {
+            "approved": { "type": "boolean", "title": "Approve into queue" },
+            "feedback": { "type": "string", "title": "Feedback" }
+          },
+          "additionalProperties": false
+        }
+      }
+      actions: [
+        { id: "approve", label: "Queue it", outcome: "approve" },
+        { id: "reject", label: "Reject", outcome: "reject" }
+      ]
+    }
+  }
+
+  flow {
+    root -> enhance
+    enhance -> assemble
+  }
+}
+
+stream draft_queue {
+  label: "Draft queue"
+  description: "Approved drafts waiting to be published. Read by the publisher graph in publisher.swirls."
+  workflow: compose_draft
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["draft_id", "original", "thread", "linkedin_post", "platforms", "scheduled_at"],
+          "properties": {
+            "draft_id": { "type": "string" },
+            "original": { "type": "string" },
+            "thread": { "type": "array", "items": { "type": "string" } },
+            "linkedin_post": { "type": "string" },
+            "platforms": { "type": "array", "items": { "type": "string", "enum": ["x", "linkedin"] } },
+            "scheduled_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.reviews.assemble?.approved === true
+      }
+      prepare: @ts {
+        const d = context.output.assemble!
+        return {
+          draft_id: d.draft_id,
+          original: d.original,
+          thread: d.thread,
+          linkedin_post: d.linkedin_post,
+          platforms: d.platforms,
+          scheduled_at: d.scheduled_at
+        }
+      }
+    }
+  }
+}
+
+trigger on_draft_submit {
+  form:draft_composer -> compose_draft
+  enabled: true
+}

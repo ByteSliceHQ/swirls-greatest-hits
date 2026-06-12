@@ -1,0 +1,187 @@
+version: 1
+
+// Typefully-style auto-plug: when a published post crosses an engagement
+// threshold, automatically reply to it with a plug (newsletter, product,
+// or follow CTA). Each post is only plugged once, tracked via plugged_log.
+
+secret autoplug_keys {
+  vars: [X_BEARER_TOKEN]
+}
+
+schedule plug_tick {
+  label: "Hourly auto-plug check"
+  cron: "30 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow auto_plug {
+  label: "Auto Plug"
+  description: "Finds the best-performing unplugged post from the latest metrics snapshot and replies to it with a plug."
+
+  root {
+    type: stream
+    label: "Read metrics snapshots"
+    stream: post_metrics
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_plugged {
+    type: stream
+    label: "Read plug log"
+    stream: plugged_log
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node pick_candidate {
+    type: code
+    label: "Pick plug candidate"
+    description: "Highest-impression post above the threshold that has not been plugged yet."
+    code: @ts {
+      const THRESHOLD = 5000
+      const snapshots = context.nodes.root.output || []
+      const latest = snapshots.length > 0 ? snapshots[0] : null
+      const plugged = (context.nodes.read_plugged.output || []).map(p => p.x_post_id)
+      const candidates = latest
+        ? (latest.posts || [])
+            .filter(p => p.impressions >= THRESHOLD)
+            .filter(p => plugged.indexOf(p.x_post_id) < 0)
+            .sort((a, b) => b.impressions - a.impressions)
+        : []
+      const top = candidates.length > 0 ? candidates[0] : null
+      return {
+        has_candidate: top !== null,
+        x_post_id: top ? top.x_post_id : '',
+        content: top ? top.content : '',
+        impressions: top ? top.impressions : 0
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_candidate", "x_post_id", "content", "impressions"],
+        "properties": {
+          "has_candidate": { "type": "boolean" },
+          "x_post_id": { "type": "string" },
+          "content": { "type": "string" },
+          "impressions": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node route {
+    type: switch
+    label: "Plug or skip"
+    cases: ["plug", "skip"]
+    router: @ts {
+      return context.nodes.pick_candidate.output.has_candidate ? 'plug' : 'skip'
+    }
+  }
+
+  node write_plug {
+    type: ai
+    label: "Write plug reply"
+    kind: text
+    model: "google/gemini-2.5-flash"
+    temperature: 0.7
+    maxTokens: 120
+    prompt: @ts {
+      const c = context.nodes.pick_candidate.output
+      return 'A post of mine is performing well. Write a single natural follow-up reply to it that plugs my newsletter at https://example.com/newsletter.\n'
+        + 'Rules: under 240 characters, plain text, no hashtags, no emojis, reference the topic of the post so it does not feel like spam.\n\n'
+        + 'Original post:\n' + c.content
+    }
+  }
+
+  node post_plug {
+    type: http
+    label: "Post plug reply"
+    method: "POST"
+    url: @ts {
+      return 'https://api.x.com/2/tweets'
+    }
+    headers: @ts {
+      return {
+        Authorization: 'Bearer ' + context.secrets.autoplug_keys.X_BEARER_TOKEN,
+        'Content-Type': 'application/json'
+      }
+    }
+    body: @ts {
+      const reply = (context.nodes.write_plug.output || '').slice(0, 280)
+      return {
+        text: reply,
+        reply: { in_reply_to_tweet_id: context.nodes.pick_candidate.output.x_post_id }
+      }
+    }
+    secrets: {
+      autoplug_keys: [X_BEARER_TOKEN]
+    }
+    failurePolicy: { strategy: "retry", maxRetries: 2, backoffMs: 10000 }
+  }
+
+  node skip {
+    type: code
+    label: "No candidate"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> read_plugged
+    read_plugged -> pick_candidate
+    pick_candidate -> route
+    route -["plug"]-> write_plug
+    write_plug -> post_plug
+    route -["skip"]-> skip
+  }
+}
+
+stream plugged_log {
+  label: "Plugged posts"
+  description: "Posts that already received an auto-plug reply, so each post is plugged at most once."
+  workflow: auto_plug
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["x_post_id", "plugged_at"],
+          "properties": {
+            "x_post_id": { "type": "string" },
+            "reply_id": { "type": "string" },
+            "impressions_at_plug": { "type": "number" },
+            "plugged_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.pick_candidate?.output?.has_candidate === true
+      }
+      prepare: @ts {
+        const c = context.nodes.pick_candidate.output
+        return {
+          x_post_id: c.x_post_id,
+          reply_id: context.output.post_plug?.data?.id ?? '',
+          impressions_at_plug: c.impressions,
+          plugged_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_plug_tick {
+  schedule:plug_tick -> auto_plug
+  enabled: true
+}

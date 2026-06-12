@@ -1,0 +1,452 @@
+version: 1
+
+// DataDog-synthetics-lite: define API/content checks in a form (URL +
+// must-contain assertion), run them every 10 minutes, alert only on
+// pass/fail transitions. Plus a chained two-step API journey (auth ->
+// authenticated call) as the multi-step pattern to copy.
+
+secret synth_keys {
+  vars: [JOURNEY_API_KEY]
+}
+
+form define_check {
+  label: "Define Synthetic Check"
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["name", "url"],
+      "properties": {
+        "name": { "type": "string", "title": "Check name" },
+        "url": { "type": "string", "title": "URL (GET)" },
+        "expect_contains": { "type": "string", "title": "Response must contain (string)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule synth_tick {
+  label: "Synthetics tick"
+  cron: "*/10 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+schedule journey_tick {
+  label: "API journey tick"
+  cron: "15,45 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow save_check {
+  label: "Save Check"
+
+  root {
+    type: code
+    label: "Normalize check"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["name", "url"],
+        "properties": {
+          "name": { "type": "string" },
+          "url": { "type": "string" },
+          "expect_contains": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        name: (context.nodes.root.input.name || '').trim(),
+        url: (context.nodes.root.input.url || '').trim(),
+        expect_contains: context.nodes.root.input.expect_contains || '',
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow run_synthetics {
+  label: "Run Synthetic Checks"
+  description: "Probes each defined check, asserts content, and alerts on pass/fail transitions."
+
+  root {
+    type: stream
+    label: "Read checks"
+    stream: synth_checks
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_state {
+    type: stream
+    label: "Read last results"
+    stream: synth_state
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node dedupe {
+    type: code
+    label: "Unique checks"
+    code: @ts {
+      const entries = context.nodes.root.output || []
+      const unique = entries.filter((e, i, arr) => arr.map(x => x.name).indexOf(e.name) === i)
+      return { checks: unique.slice(0, 20), has_checks: unique.length > 0 }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anything defined?"
+    cases: ["run", "idle"]
+    router: @ts {
+      return context.nodes.dedupe.output.has_checks ? 'run' : 'idle'
+    }
+  }
+
+  node probe_each {
+    type: map
+    label: "Probe each check"
+    items: @ts {
+      return context.nodes.dedupe.output.checks
+    }
+    maxItems: 20
+    concurrency: 5
+
+    subgraph {
+      root {
+        type: code
+        label: "Check in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["name", "url"],
+            "properties": {
+              "name": { "type": "string" },
+              "url": { "type": "string" },
+              "expect_contains": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node call {
+        type: http
+        label: "Call endpoint"
+        method: "GET"
+        url: @ts {
+          return context.nodes.root.output.url
+        }
+        failurePolicy: { strategy: "fallback", fallbackValue: { probe_failed: true } }
+      }
+
+      node assert {
+        type: code
+        label: "Assert response"
+        code: @ts {
+          const c = context.nodes.root.output
+          const res = context.nodes.call.output as any
+          const hardFail = Boolean(res && res.probe_failed === true)
+          const body = JSON.stringify(res || '')
+          const needle = c.expect_contains || ''
+          const contentOk = needle.length === 0 || body.indexOf(needle) >= 0
+          const pass = !hardFail && contentOk
+          return {
+            name: c.name,
+            url: c.url,
+            pass: pass,
+            reason: hardFail ? 'request failed' : (contentOk ? 'ok' : 'missing expected content: ' + needle),
+            checked_at: new Date().toISOString()
+          }
+        }
+      }
+
+      flow {
+        root -> call
+        call -> assert
+      }
+    }
+  }
+
+  node compare {
+    type: code
+    label: "Detect transitions"
+    code: @ts {
+      const results = (context.nodes.probe_each.output || []).map(r => (r as any).assert).filter(Boolean)
+      const prevRecords = context.nodes.read_state.output || []
+      const baseline = prevRecords.length > 0 ? prevRecords[0] : null
+      const transitions = []
+      for (const r of results) {
+        const prev = baseline ? (baseline.results || []).filter(p => p.name === r.name)[0] : null
+        if (prev && prev.pass !== r.pass) {
+          transitions.push({ name: r.name, url: r.url, change: r.pass ? 'recovered' : 'failing', reason: r.reason })
+        }
+        if (!prev && !r.pass) {
+          transitions.push({ name: r.name, url: r.url, change: 'failing', reason: r.reason })
+        }
+      }
+      return {
+        results: results,
+        transitions: transitions,
+        has_transitions: transitions.length > 0,
+        ran: results.length
+      }
+    }
+  }
+
+  node alert_gate {
+    type: switch
+    label: "State changed?"
+    cases: ["alert", "quiet"]
+    router: @ts {
+      return context.nodes.compare.output.has_transitions ? 'alert' : 'quiet'
+    }
+  }
+
+  node alert_email {
+    type: email
+    label: "Synthetics alert"
+    from: "Synthetics <synthetics@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      const t = context.nodes.compare.output.transitions
+      const failing = t.filter(x => x.change === 'failing').length
+      return failing > 0 ? ('FAILING: ' + failing + ' synthetic check(s)') : 'Synthetics recovered'
+    }
+    text: @ts {
+      const lines = context.nodes.compare.output.transitions.map(t => {
+        return '- ' + t.change.toUpperCase() + ': ' + t.name + ' (' + t.url + ') - ' + t.reason
+      })
+      return lines.join('\n')
+    }
+  }
+
+  node quiet {
+    type: code
+    label: "No change"
+    code: @ts {
+      return { quiet: true }
+    }
+  }
+
+  node idle {
+    type: code
+    label: "No checks"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> read_state
+    read_state -> dedupe
+    dedupe -> gate
+    gate -["run"]-> probe_each
+    gate -["idle"]-> idle
+    probe_each -> compare
+    compare -> alert_gate
+    alert_gate -["alert"]-> alert_email
+    alert_gate -["quiet"]-> quiet
+  }
+}
+
+workflow api_journey {
+  label: "API Journey: auth then fetch"
+  description: "Multi-step synthetic: obtain a session, use it, assert the chained result. Copy this pattern for longer journeys."
+
+  root {
+    type: code
+    label: "Journey start"
+    code: @ts {
+      return { started_at: new Date().toISOString() }
+    }
+  }
+
+  node step_auth {
+    type: http
+    label: "Step 1: authenticate"
+    method: "POST"
+    url: @ts {
+      return 'https://api.example.com/v1/auth/session'
+    }
+    headers: @ts {
+      return {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + context.secrets.synth_keys.JOURNEY_API_KEY
+      }
+    }
+    body: @ts {
+      return { scope: 'synthetic-check' }
+    }
+    secrets: {
+      synth_keys: [JOURNEY_API_KEY]
+    }
+    failurePolicy: { strategy: "fallback", fallbackValue: { probe_failed: true } }
+  }
+
+  node step_fetch {
+    type: http
+    label: "Step 2: authenticated fetch"
+    method: "GET"
+    url: @ts {
+      const auth = context.nodes.step_auth.output as any
+      const token = (auth && auth.session_token) ? auth.session_token : 'missing'
+      return 'https://api.example.com/v1/me?session=' + token
+    }
+    failurePolicy: { strategy: "fallback", fallbackValue: { probe_failed: true } }
+  }
+
+  node journey_assert {
+    type: code
+    label: "Assert journey"
+    code: @ts {
+      const auth = context.nodes.step_auth.output as any
+      const me = context.nodes.step_fetch.output as any
+      const authOk = !(auth && auth.probe_failed)
+      const fetchOk = !(me && me.probe_failed) && JSON.stringify(me || '').indexOf('id') >= 0
+      return {
+        pass: authOk && fetchOk,
+        reason: !authOk ? 'auth step failed' : (!fetchOk ? 'authenticated fetch failed' : 'ok'),
+        checked_at: new Date().toISOString()
+      }
+    }
+  }
+
+  node journey_gate {
+    type: switch
+    label: "Journey ok?"
+    cases: ["fail", "ok"]
+    router: @ts {
+      return context.nodes.journey_assert.output.pass ? 'ok' : 'fail'
+    }
+  }
+
+  node journey_alert {
+    type: email
+    label: "Journey failure alert"
+    from: "Synthetics <synthetics@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'API journey FAILED: ' + context.nodes.journey_assert.output.reason
+    }
+    text: @ts {
+      const a = context.nodes.journey_assert.output
+      return 'The auth-then-fetch journey failed at ' + a.checked_at + '.\nReason: ' + a.reason
+    }
+  }
+
+  node journey_ok {
+    type: code
+    label: "Journey passed"
+    code: @ts {
+      return { ok: true }
+    }
+  }
+
+  flow {
+    root -> step_auth
+    step_auth -> step_fetch
+    step_fetch -> journey_assert
+    journey_assert -> journey_gate
+    journey_gate -["fail"]-> journey_alert
+    journey_gate -["ok"]-> journey_ok
+  }
+}
+
+stream synth_checks {
+  label: "Synthetic checks"
+  workflow: save_check
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["name", "url", "expect_contains", "added_at"],
+          "properties": {
+            "name": { "type": "string" },
+            "url": { "type": "string" },
+            "expect_contains": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.url ?? '').indexOf('http') === 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream synth_state {
+  label: "Check result history"
+  workflow: run_synthetics
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["results", "ran_at"],
+          "properties": {
+            "results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string" },
+                  "url": { "type": "string" },
+                  "pass": { "type": "boolean" },
+                  "reason": { "type": "string" },
+                  "checked_at": { "type": "string" }
+                }
+              }
+            },
+            "ran_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.nodes.compare?.output?.ran ?? 0) > 0
+      }
+      prepare: @ts {
+        return {
+          results: context.nodes.compare.output.results,
+          ran_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_check_defined {
+  form:define_check -> save_check
+  enabled: true
+}
+
+trigger on_synth_tick {
+  schedule:synth_tick -> run_synthetics
+  enabled: true
+}
+
+trigger on_journey_tick {
+  schedule:journey_tick -> api_journey
+  enabled: true
+}

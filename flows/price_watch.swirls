@@ -1,0 +1,425 @@
+version: 1
+
+// n8n template classic: competitor price monitoring. Add URLs via a form,
+// a 6-hourly tick scrapes each page, AI extracts structured offers, the
+// run is diffed against the previous snapshot, and changes email you.
+
+form watch_competitor {
+  label: "Watch a Competitor Page"
+  description: "Add a pricing page to the watchlist."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "title": "Pricing page URL" },
+        "competitor": { "type": "string", "title": "Competitor name" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule price_tick {
+  label: "Price check tick"
+  cron: "0 */6 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow add_watch {
+  label: "Add Watch Target"
+  description: "Normalizes a watchlist entry."
+
+  root {
+    type: code
+    label: "Normalize target"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": { "type": "string" },
+          "competitor": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["url", "competitor", "added_at"],
+        "properties": {
+          "url": { "type": "string" },
+          "competitor": { "type": "string" },
+          "added_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      return {
+        url: (input.url || '').trim(),
+        competitor: input.competitor || 'unnamed competitor',
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow check_prices {
+  label: "Check Competitor Prices"
+  description: "Scrapes every watched page, AI-extracts offers, diffs against the last snapshot, and alerts on changes."
+
+  root {
+    type: stream
+    label: "Read watchlist"
+    stream: watchlist
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_prev {
+    type: stream
+    label: "Read previous snapshots"
+    stream: price_snapshots
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node dedupe_watch {
+    type: code
+    label: "Unique targets"
+    code: @ts {
+      const entries = context.nodes.root.output || []
+      const seen = entries.filter((e, i, arr) => arr.map(x => x.url).indexOf(e.url) === i)
+      return { targets: seen.slice(0, 10) }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["targets"],
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": { "type": "string" },
+                "competitor": { "type": "string" }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node scan_each {
+    type: map
+    label: "Scrape and extract each page"
+    items: @ts {
+      return context.nodes.dedupe_watch.output.targets
+    }
+    maxItems: 10
+    concurrency: 2
+
+    subgraph {
+      root {
+        type: code
+        label: "Target in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+              "url": { "type": "string" },
+              "competitor": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node fetch_page {
+        type: scrape
+        label: "Scrape pricing page"
+        url: @ts {
+          return context.nodes.root.output.url
+        }
+        onlyMainContent: true
+        formats: ["markdown"]
+      }
+
+      node extract {
+        type: ai
+        label: "Extract offers"
+        kind: object
+        model: "google/gemini-2.5-flash"
+        temperature: 0.1
+        prompt: @ts {
+          const content = JSON.stringify(context.nodes.fetch_page.output).slice(0, 15000)
+          return 'Extract every product or plan offer with a visible price from this scraped pricing page content. Use the monthly price when both monthly and annual are shown. If no offers are visible, return an empty array.\n\n'
+            + content
+        }
+        schema: @json {
+          {
+            "type": "object",
+            "required": ["offers"],
+            "properties": {
+              "offers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["product", "price", "currency"],
+                  "properties": {
+                    "product": { "type": "string" },
+                    "price": { "type": "number" },
+                    "currency": { "type": "string" }
+                  }
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+
+      node package {
+        type: code
+        label: "Package snapshot"
+        code: @ts {
+          const t = context.nodes.root.output
+          return {
+            url: t.url,
+            competitor: t.competitor || 'unnamed competitor',
+            offers: context.nodes.extract.output.offers,
+            checked_at: new Date().toISOString()
+          }
+        }
+      }
+
+      flow {
+        root -> fetch_page
+        fetch_page -> extract
+        extract -> package
+      }
+    }
+  }
+
+  node diff {
+    type: code
+    label: "Diff against last snapshot"
+    code: @ts {
+      const rows = (context.nodes.scan_each.output || []).map(r => (r as any).package).filter(Boolean)
+      const prevRecords = context.nodes.read_prev.output || []
+      const baseline = prevRecords.length > 0 ? prevRecords[0] : null
+      const changes = []
+      if (baseline) {
+        for (const snap of rows) {
+          const prevSnap = (baseline.snapshots || []).filter(s => s.url === snap.url)[0]
+          if (!prevSnap) continue
+          for (const offer of snap.offers) {
+            const prevOffer = prevSnap.offers.filter(o => o.product.toLowerCase() === offer.product.toLowerCase())[0]
+            if (!prevOffer) {
+              changes.push({
+                competitor: snap.competitor,
+                product: offer.product,
+                change_type: 'new_offer',
+                old_price: 0,
+                new_price: offer.price,
+                currency: offer.currency
+              })
+            } else if (prevOffer.price !== offer.price) {
+              changes.push({
+                competitor: snap.competitor,
+                product: offer.product,
+                change_type: 'price_change',
+                old_price: prevOffer.price,
+                new_price: offer.price,
+                currency: offer.currency
+              })
+            }
+          }
+        }
+      }
+      return {
+        has_changes: changes.length > 0,
+        changes: changes,
+        snapshots: rows,
+        scanned: rows.length
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_changes", "changes", "snapshots", "scanned"],
+        "properties": {
+          "has_changes": { "type": "boolean" },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "competitor": { "type": "string" },
+                "product": { "type": "string" },
+                "change_type": { "type": "string" },
+                "old_price": { "type": "number" },
+                "new_price": { "type": "number" },
+                "currency": { "type": "string" }
+              }
+            }
+          },
+          "snapshots": { "type": "array" },
+          "scanned": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anything changed?"
+    cases: ["alert", "quiet"]
+    router: @ts {
+      return context.nodes.diff.output.has_changes ? 'alert' : 'quiet'
+    }
+  }
+
+  node alert_email {
+    type: email
+    label: "Email price alert"
+    from: "Price Watch <alerts@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'Competitor price change: ' + context.nodes.diff.output.changes.length + ' update(s)'
+    }
+    text: @ts {
+      const lines = context.nodes.diff.output.changes.map(c => {
+        const verb = c.change_type === 'new_offer' ? 'NEW OFFER' : (c.old_price + ' -> ' + c.new_price)
+        return '- ' + c.competitor + ' / ' + c.product + ': ' + verb + ' ' + c.currency.toUpperCase()
+      })
+      return 'Detected on the last scan:\n\n' + lines.join('\n')
+    }
+  }
+
+  node quiet {
+    type: code
+    label: "No changes"
+    code: @ts {
+      return { changes: 0 }
+    }
+  }
+
+  flow {
+    root -> read_prev
+    read_prev -> dedupe_watch
+    dedupe_watch -> scan_each
+    scan_each -> diff
+    diff -> gate
+    gate -["alert"]-> alert_email
+    gate -["quiet"]-> quiet
+  }
+}
+
+stream watchlist {
+  label: "Price watchlist"
+  description: "Pages to monitor."
+  workflow: add_watch
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["url", "competitor", "added_at"],
+          "properties": {
+            "url": { "type": "string" },
+            "competitor": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.url ?? '').length > 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream price_snapshots {
+  label: "Price snapshots"
+  description: "One record per scan run with all extracted offers. Also consumed by the ops agent as internal data."
+  workflow: check_prices
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["checked_at", "snapshots"],
+          "properties": {
+            "checked_at": { "type": "string" },
+            "snapshots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "url": { "type": "string" },
+                  "competitor": { "type": "string" },
+                  "offers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "product": { "type": "string" },
+                        "price": { "type": "number" },
+                        "currency": { "type": "string" }
+                      }
+                    }
+                  },
+                  "checked_at": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.nodes.diff?.output?.scanned ?? 0) > 0
+      }
+      prepare: @ts {
+        return {
+          checked_at: new Date().toISOString(),
+          snapshots: context.nodes.diff.output.snapshots
+        }
+      }
+    }
+  }
+}
+
+trigger on_watch_added {
+  form:watch_competitor -> add_watch
+  enabled: true
+}
+
+trigger on_price_tick {
+  schedule:price_tick -> check_prices
+  enabled: true
+}

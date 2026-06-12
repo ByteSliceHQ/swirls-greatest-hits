@@ -1,0 +1,418 @@
+version: 1
+
+// Customer.io / Lemlist-style lifecycle sequences for OPTED-IN contacts:
+// enroll from your signup flow via webhook, send a 3-step onboarding
+// sequence spaced by real wait nodes (days apart), and stop instantly
+// if the contact replies or opts out between steps.
+
+secret drip_keys {
+  vars: [DRIP_TOKEN]
+}
+
+webhook drip_enroll {
+  label: "Enroll Contact"
+  description: "POST from your signup flow. Opted-in contacts only."
+  enabled: true
+  secret: drip_keys.DRIP_TOKEN
+  header: "X-Drip-Token"
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["email"],
+      "properties": {
+        "email": { "type": "string" },
+        "name": { "type": "string" }
+      },
+      "additionalProperties": true
+    }
+  }
+}
+
+webhook drip_reply {
+  label: "Reply Detected"
+  description: "POST here when the contact replies (e.g. from your inbox automation). Stops their sequence."
+  enabled: true
+  secret: drip_keys.DRIP_TOKEN
+  header: "X-Drip-Token"
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["email"],
+      "properties": {
+        "email": { "type": "string" }
+      },
+      "additionalProperties": true
+    }
+  }
+}
+
+form drip_optout {
+  label: "Stop these emails"
+  visibility: public
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["email"],
+      "properties": {
+        "email": { "type": "string", "title": "Your email" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+workflow record_reply {
+  label: "Record Reply"
+
+  root {
+    type: code
+    label: "Normalize reply"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+    code: @ts {
+      return {
+        email: (context.nodes.root.input.email || '').toLowerCase().trim(),
+        replied_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow record_optout {
+  label: "Record Opt-Out"
+
+  root {
+    type: code
+    label: "Normalize opt-out"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        email: (context.nodes.root.input.email || '').toLowerCase().trim(),
+        opted_out_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow run_sequence {
+  label: "Onboarding Sequence"
+  description: "Welcome now, tips on day 2, check-in on day 4. Stops on reply or opt-out."
+
+  root {
+    type: code
+    label: "Enrollee in"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string" },
+          "name": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email", "name"],
+        "properties": {
+          "email": { "type": "string" },
+          "name": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        email: (context.nodes.root.input.email || '').toLowerCase().trim(),
+        name: context.nodes.root.input.name || 'there'
+      }
+    }
+  }
+
+  node step1 {
+    type: email
+    label: "Step 1: welcome"
+    from: "Sam <sam@example.com>"
+    to: @ts {
+      return context.nodes.root.output.email
+    }
+    subject: @ts {
+      return 'Welcome - here is the 2-minute version'
+    }
+    text: @ts {
+      const c = context.nodes.root.output
+      return 'Hi ' + c.name + ',\n\n'
+        + 'Thanks for signing up. The fastest way to get value: connect your first data source (takes about 2 minutes): https://example.com/start\n\n'
+        + 'Reply to this email any time - a human reads every reply.\n\n'
+        + 'Sam\n\n--\nStop these emails: https://example.com/forms/drip_optout'
+    }
+  }
+
+  node wait_two_days {
+    type: wait
+    label: "Wait 2 days"
+    amount: 2
+    unit: "days"
+  }
+
+  node check_after_step1 {
+    type: stream
+    label: "Replies since enroll"
+    stream: drip_replies
+    version: v1
+    filter: @ts {
+      return { email: { eq: context.nodes.root.output.email } }
+    }
+  }
+
+  node check_optout_step1 {
+    type: stream
+    label: "Opt-outs"
+    stream: drip_optouts
+    version: v1
+    filter: @ts {
+      return { email: { eq: context.nodes.root.output.email } }
+    }
+  }
+
+  node gate1 {
+    type: switch
+    label: "Still engaged?"
+    cases: ["continue", "stop"]
+    router: @ts {
+      const replied = (context.nodes.check_after_step1.output || []).length > 0
+      const opted = (context.nodes.check_optout_step1.output || []).length > 0
+      return (replied || opted) ? 'stop' : 'continue'
+    }
+  }
+
+  node step2 {
+    type: email
+    label: "Step 2: tips"
+    from: "Sam <sam@example.com>"
+    to: @ts {
+      return context.nodes.root.output.email
+    }
+    subject: @ts {
+      return 'Three things most people miss'
+    }
+    text: @ts {
+      const c = context.nodes.root.output
+      return 'Hi ' + c.name + ',\n\n'
+        + 'Three quick wins once your first source is connected:\n'
+        + '1. Turn on the daily digest so results come to you.\n'
+        + '2. Invite a teammate - shared context halves setup time.\n'
+        + '3. Star anything useful; starred items train your defaults.\n\n'
+        + 'Stuck on any of these? Just reply.\n\nSam\n\n--\nStop these emails: https://example.com/forms/drip_optout'
+    }
+  }
+
+  node wait_two_more {
+    type: wait
+    label: "Wait 2 more days"
+    amount: 2
+    unit: "days"
+  }
+
+  node check_after_step2 {
+    type: stream
+    label: "Replies since step 2"
+    stream: drip_replies
+    version: v1
+    filter: @ts {
+      return { email: { eq: context.nodes.root.output.email } }
+    }
+  }
+
+  node check_optout_step2 {
+    type: stream
+    label: "Opt-outs again"
+    stream: drip_optouts
+    version: v1
+    filter: @ts {
+      return { email: { eq: context.nodes.root.output.email } }
+    }
+  }
+
+  node gate2 {
+    type: switch
+    label: "Still engaged before close?"
+    cases: ["continue", "stop"]
+    router: @ts {
+      const replied = (context.nodes.check_after_step2.output || []).length > 0
+      const opted = (context.nodes.check_optout_step2.output || []).length > 0
+      return (replied || opted) ? 'stop' : 'continue'
+    }
+  }
+
+  node step3 {
+    type: email
+    label: "Step 3: check-in"
+    from: "Sam <sam@example.com>"
+    to: @ts {
+      return context.nodes.root.output.email
+    }
+    subject: @ts {
+      return 'How is it going?'
+    }
+    text: @ts {
+      const c = context.nodes.root.output
+      return 'Hi ' + c.name + ',\n\n'
+        + 'You have been in for four days - honest question: is anything confusing or missing? One-line replies are perfect; I read them all.\n\n'
+        + 'Sam\n\n--\nStop these emails: https://example.com/forms/drip_optout'
+    }
+  }
+
+  node stopped_early {
+    type: code
+    label: "Stopped after step 1"
+    code: @ts {
+      return { stopped_after: 1 }
+    }
+  }
+
+  node stopped_late {
+    type: code
+    label: "Stopped after step 2"
+    code: @ts {
+      return { stopped_after: 2 }
+    }
+  }
+
+  flow {
+    root -> step1
+    step1 -> wait_two_days
+    wait_two_days -> check_after_step1
+    check_after_step1 -> check_optout_step1
+    check_optout_step1 -> gate1
+    gate1 -["continue"]-> step2
+    gate1 -["stop"]-> stopped_early
+    step2 -> wait_two_more
+    wait_two_more -> check_after_step2
+    check_after_step2 -> check_optout_step2
+    check_optout_step2 -> gate2
+    gate2 -["continue"]-> step3
+    gate2 -["stop"]-> stopped_late
+  }
+}
+
+stream drip_replies {
+  label: "Replies"
+  workflow: record_reply
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["email", "replied_at"],
+          "properties": {
+            "email": { "type": "string" },
+            "replied_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.email ?? '').indexOf('@') > 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream drip_optouts {
+  label: "Opt-outs"
+  workflow: record_optout
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["email", "opted_out_at"],
+          "properties": {
+            "email": { "type": "string" },
+            "opted_out_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.email ?? '').indexOf('@') > 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream drip_log {
+  label: "Sequence outcomes"
+  workflow: run_sequence
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["email", "outcome", "finished_at"],
+          "properties": {
+            "email": { "type": "string" },
+            "outcome": { "type": "string", "enum": ["completed", "stopped_step1", "stopped_step2"] },
+            "finished_at": { "type": "string" }
+          }
+        }
+      }
+      prepare: @ts {
+        const outcome = context.output.stopped_early
+          ? 'stopped_step1'
+          : (context.output.stopped_late ? 'stopped_step2' : 'completed')
+        return {
+          email: context.nodes.root.output.email,
+          outcome: outcome,
+          finished_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_enroll {
+  webhook:drip_enroll -> run_sequence
+  enabled: true
+}
+
+trigger on_reply {
+  webhook:drip_reply -> record_reply
+  enabled: true
+}
+
+trigger on_optout {
+  form:drip_optout -> record_optout
+  enabled: true
+}

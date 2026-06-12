@@ -1,0 +1,280 @@
+version: 1
+
+// A cover of Delighted / AskNicely: a PUBLIC one-question NPS survey, every
+// response banked to a stream, and a weekly report that computes the
+// NPS score and AI-extracts themes from the comments.
+
+form nps_survey {
+  label: "How likely are you to recommend us?"
+  description: "Public NPS survey. Link it from your app, emails, or receipts."
+  visibility: public
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["score"],
+      "properties": {
+        "score": { "type": "number", "title": "0 (not likely) to 10 (very likely)" },
+        "comment": { "type": "string", "title": "What is the main reason for your score?" },
+        "email": { "type": "string", "title": "Email (optional)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule nps_weekly {
+  label: "Weekly NPS report"
+  cron: "0 9 * * 1"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow record_response {
+  label: "Record NPS Response"
+
+  root {
+    type: code
+    label: "Validate response"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["score"],
+        "properties": {
+          "score": { "type": "number" },
+          "comment": { "type": "string" },
+          "email": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["score", "comment", "email", "bucket", "valid", "responded_at"],
+        "properties": {
+          "score": { "type": "number" },
+          "comment": { "type": "string" },
+          "email": { "type": "string" },
+          "bucket": { "type": "string" },
+          "valid": { "type": "boolean" },
+          "responded_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      const score = Math.round(Number(input.score))
+      const valid = score >= 0 && score <= 10
+      const bucket = score >= 9 ? 'promoter' : (score >= 7 ? 'passive' : 'detractor')
+      return {
+        score: score,
+        comment: input.comment || '',
+        email: input.email || '',
+        bucket: bucket,
+        valid: valid,
+        responded_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow nps_report {
+  label: "Weekly NPS Report"
+  description: "Computes NPS over the last 7 days and AI-extracts themes from comments."
+
+  root {
+    type: stream
+    label: "Read week of responses"
+    stream: nps_responses
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 7 * 86400000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node compute {
+    type: code
+    label: "Compute NPS"
+    code: @ts {
+      const rows = context.nodes.root.output || []
+      const total = rows.length
+      const promoters = rows.filter(r => r.bucket === 'promoter').length
+      const detractors = rows.filter(r => r.bucket === 'detractor').length
+      const nps = total > 0 ? Math.round(((promoters - detractors) / total) * 100) : 0
+      const comments = rows
+        .filter(r => (r.comment || '').length > 3)
+        .map(r => '[' + r.bucket + ', ' + r.score + '] ' + r.comment)
+      return {
+        week_of: new Date().toISOString().slice(0, 10),
+        total: total,
+        promoters: promoters,
+        passives: total - promoters - detractors,
+        detractors: detractors,
+        nps: nps,
+        comments: comments
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["week_of", "total", "promoters", "passives", "detractors", "nps", "comments"],
+        "properties": {
+          "week_of": { "type": "string" },
+          "total": { "type": "number" },
+          "promoters": { "type": "number" },
+          "passives": { "type": "number" },
+          "detractors": { "type": "number" },
+          "nps": { "type": "number" },
+          "comments": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node themes {
+    type: ai
+    label: "Extract themes"
+    kind: object
+    model: "google/gemini-2.5-flash"
+    temperature: 0.3
+    prompt: @ts {
+      const c = context.nodes.compute.output
+      return 'These are NPS survey comments from the past week, each prefixed with [bucket, score]. Extract the top recurring themes. For each theme: a short name, whether it mostly drives promoters or detractors, and one representative paraphrase (do not quote verbatim).\n\n'
+        + c.comments.join('\n')
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["themes"],
+        "properties": {
+          "themes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "drives", "example"],
+              "properties": {
+                "name": { "type": "string" },
+                "drives": { "type": "string", "enum": ["promoters", "detractors", "mixed"] },
+                "example": { "type": "string" }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node report_email {
+    type: email
+    label: "Email NPS report"
+    from: "Pulse <pulse@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      const c = context.nodes.compute.output
+      return 'NPS this week: ' + c.nps + ' (' + c.total + ' responses)'
+    }
+    text: @ts {
+      const c = context.nodes.compute.output
+      const t = context.nodes.themes.output.themes
+      const themeLines = t.map(x => '- ' + x.name + ' (drives ' + x.drives + '): ' + x.example)
+      return 'NPS: ' + c.nps + '\n'
+        + 'Responses: ' + c.total + ' | Promoters: ' + c.promoters + ' | Passives: ' + c.passives + ' | Detractors: ' + c.detractors + '\n\n'
+        + 'Themes:\n'
+        + (themeLines.length > 0 ? themeLines.join('\n') : 'Not enough comments this week.')
+    }
+  }
+
+  flow {
+    root -> compute
+    compute -> themes
+    themes -> report_email
+  }
+}
+
+stream nps_responses {
+  label: "NPS responses"
+  workflow: record_response
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["score", "bucket", "comment", "email", "responded_at"],
+          "properties": {
+            "score": { "type": "number" },
+            "bucket": { "type": "string", "enum": ["promoter", "passive", "detractor"] },
+            "comment": { "type": "string" },
+            "email": { "type": "string" },
+            "responded_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.output.root?.valid === true
+      }
+      prepare: @ts {
+        const r = context.output.root!
+        return {
+          score: r.score,
+          bucket: r.bucket,
+          comment: r.comment,
+          email: r.email,
+          responded_at: r.responded_at
+        }
+      }
+    }
+  }
+}
+
+stream nps_history {
+  label: "Weekly NPS history"
+  workflow: nps_report
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["week_of", "nps", "total", "promoters", "passives", "detractors"],
+          "properties": {
+            "week_of": { "type": "string" },
+            "nps": { "type": "number" },
+            "total": { "type": "number" },
+            "promoters": { "type": "number" },
+            "passives": { "type": "number" },
+            "detractors": { "type": "number" }
+          }
+        }
+      }
+      prepare: @ts {
+        const c = context.nodes.compute.output
+        return {
+          week_of: c.week_of,
+          nps: c.nps,
+          total: c.total,
+          promoters: c.promoters,
+          passives: c.passives,
+          detractors: c.detractors
+        }
+      }
+    }
+  }
+}
+
+trigger on_nps_response {
+  form:nps_survey -> record_response
+  enabled: true
+}
+
+trigger on_nps_weekly {
+  schedule:nps_weekly -> nps_report
+  enabled: true
+}

@@ -1,0 +1,237 @@
+version: 1
+
+// Typefully-style queue publisher: every 15 minutes, pick the oldest due
+// approved draft from the queue and cross-post it to X and LinkedIn.
+// Published drafts are logged to the published_posts stream, which also
+// acts as the dedupe list so a draft is only published once.
+
+secret publisher_keys {
+  vars: [X_BEARER_TOKEN, LINKEDIN_ACCESS_TOKEN, LINKEDIN_AUTHOR_URN]
+}
+
+schedule publish_tick {
+  label: "Publish queue tick"
+  cron: "*/15 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow publish_due {
+  label: "Publish Due Drafts"
+  description: "Reads the approved draft queue, picks the oldest due draft not yet published, and cross-posts it to the selected platforms."
+
+  root {
+    type: stream
+    label: "Read draft queue"
+    stream: draft_queue
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_published {
+    type: stream
+    label: "Read publish log"
+    stream: published_posts
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node pick_due {
+    type: code
+    label: "Pick next due draft"
+    description: "Oldest approved draft whose scheduled time has passed (or that has no scheduled time) and that has not been published yet."
+    code: @ts {
+      const drafts = context.nodes.root.output || []
+      const published = context.nodes.read_published.output || []
+      const doneIds = published.map(p => p.draft_id)
+      const now = new Date().toISOString()
+      const due = drafts
+        .filter(d => doneIds.indexOf(d.draft_id) < 0)
+        .filter(d => !d.scheduled_at || d.scheduled_at <= now)
+      // Stream reads return newest first, so the last element is the oldest.
+      const next = due.length > 0 ? due[due.length - 1] : null
+      return {
+        has_due: next !== null,
+        draft_id: next ? next.draft_id : '',
+        thread: next ? next.thread : [],
+        linkedin_post: next ? next.linkedin_post : '',
+        platforms: next ? next.platforms : []
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_due", "draft_id", "thread", "linkedin_post", "platforms"],
+        "properties": {
+          "has_due": { "type": "boolean" },
+          "draft_id": { "type": "string" },
+          "thread": { "type": "array", "items": { "type": "string" } },
+          "linkedin_post": { "type": "string" },
+          "platforms": { "type": "array", "items": { "type": "string", "enum": ["x", "linkedin"] } }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node route_x {
+    type: switch
+    label: "Route X"
+    cases: ["post", "skip"]
+    router: @ts {
+      const d = context.nodes.pick_due.output
+      return (d.has_due && d.platforms.indexOf('x') >= 0) ? 'post' : 'skip'
+    }
+  }
+
+  node publish_x {
+    type: http
+    label: "Post to X"
+    description: "Posts the first segment of the thread. Full thread chaining needs reply ids and is left as a follow-up."
+    method: "POST"
+    url: @ts {
+      return 'https://api.x.com/2/tweets'
+    }
+    headers: @ts {
+      return {
+        Authorization: 'Bearer ' + context.secrets.publisher_keys.X_BEARER_TOKEN,
+        'Content-Type': 'application/json'
+      }
+    }
+    body: @ts {
+      const thread = context.nodes.pick_due.output.thread
+      return { text: thread.length > 0 ? thread[0].slice(0, 280) : '' }
+    }
+    secrets: {
+      publisher_keys: [X_BEARER_TOKEN]
+    }
+    failurePolicy: { strategy: "retry", maxRetries: 2, backoffMs: 10000 }
+  }
+
+  node skip_x {
+    type: code
+    label: "Skip X"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  node route_linkedin {
+    type: switch
+    label: "Route LinkedIn"
+    cases: ["post", "skip"]
+    router: @ts {
+      const d = context.nodes.pick_due.output
+      return (d.has_due && d.platforms.indexOf('linkedin') >= 0) ? 'post' : 'skip'
+    }
+  }
+
+  node publish_linkedin {
+    type: http
+    label: "Post to LinkedIn"
+    method: "POST"
+    url: @ts {
+      return 'https://api.linkedin.com/v2/ugcPosts'
+    }
+    headers: @ts {
+      return {
+        Authorization: 'Bearer ' + context.secrets.publisher_keys.LINKEDIN_ACCESS_TOKEN,
+        'Content-Type': 'application/json',
+        'X-Restli-Protocol-Version': '2.0.0'
+      }
+    }
+    body: @ts {
+      const text = context.nodes.pick_due.output.linkedin_post || ''
+      return {
+        author: context.secrets.publisher_keys.LINKEDIN_AUTHOR_URN,
+        lifecycleState: 'PUBLISHED',
+        specificContent: {
+          'com.linkedin.ugc.ShareContent': {
+            shareCommentary: { text: text },
+            shareMediaCategory: 'NONE'
+          }
+        },
+        visibility: { 'com.linkedin.ugc.MemberNetworkVisibility': 'PUBLIC' }
+      }
+    }
+    secrets: {
+      publisher_keys: [LINKEDIN_ACCESS_TOKEN, LINKEDIN_AUTHOR_URN]
+    }
+    failurePolicy: { strategy: "retry", maxRetries: 2, backoffMs: 10000 }
+  }
+
+  node skip_linkedin {
+    type: code
+    label: "Skip LinkedIn"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> read_published
+    read_published -> pick_due
+    pick_due -> route_x
+    pick_due -> route_linkedin
+    route_x -["post"]-> publish_x
+    route_x -["skip"]-> skip_x
+    route_linkedin -["post"]-> publish_linkedin
+    route_linkedin -["skip"]-> skip_linkedin
+  }
+}
+
+stream published_posts {
+  label: "Published posts"
+  description: "Log of publish attempts. Used for dedupe by the publisher and as the source for analytics."
+  workflow: publish_due
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["draft_id", "platforms", "published_at"],
+          "properties": {
+            "draft_id": { "type": "string" },
+            "x_post_id": { "type": "string" },
+            "linkedin_post_id": { "type": "string" },
+            "text": { "type": "string" },
+            "thread": { "type": "array", "items": { "type": "string" } },
+            "platforms": { "type": "array", "items": { "type": "string", "enum": ["x", "linkedin"] } },
+            "published_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.pick_due?.output?.has_due === true
+      }
+      prepare: @ts {
+        const pick = context.nodes.pick_due.output
+        const xId = context.output.publish_x?.data?.id ?? ''
+        const liId = context.output.publish_linkedin?.id ?? ''
+        const platforms = []
+        if (xId) platforms.push('x')
+        if (liId) platforms.push('linkedin')
+        return {
+          draft_id: pick.draft_id,
+          x_post_id: xId,
+          linkedin_post_id: liId,
+          text: pick.thread.length > 0 ? pick.thread[0] : '',
+          thread: pick.thread,
+          platforms: platforms,
+          published_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_publish_tick {
+  schedule:publish_tick -> publish_due
+  enabled: true
+}

@@ -1,0 +1,223 @@
+version: 1
+
+// Zap: payment events -> dunning email on failure (plus Slack alert),
+// Slack celebration on success. Polls the payment_events topic stream
+// every 5 minutes and handles the oldest unprocessed event per tick.
+
+secret payment_keys {
+  vars: [SLACK_WEBHOOK_URL]
+}
+
+schedule payment_tick {
+  label: "Payment zap tick"
+  cron: "*/5 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow process_payments {
+  label: "Handle Payment Events"
+  description: "Routes failed payments to dunning plus a Slack alert, and successful payments to a Slack celebration."
+
+  root {
+    type: stream
+    label: "Read payment topic"
+    stream: payment_events
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_done {
+    type: stream
+    label: "Read processed log"
+    stream: processed_payments
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node pick_next {
+    type: code
+    label: "Select next payment event"
+    code: @ts {
+      const events = context.nodes.root.output || []
+      const doneIds = (context.nodes.read_done.output || []).map(r => r.event_id)
+      const fresh = events.filter(e => doneIds.indexOf(e.event_id) < 0)
+      const next = fresh.length > 0 ? fresh[fresh.length - 1] : null
+      return {
+        has_event: next !== null,
+        event_id: next ? next.event_id : '',
+        kind: next ? next.kind : 'other',
+        amount: next ? next.amount : 0,
+        currency: next ? next.currency : 'usd',
+        customer_email: next ? next.customer_email : '',
+        customer_name: next ? next.customer_name : ''
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_event", "event_id", "kind", "amount", "currency", "customer_email", "customer_name"],
+        "properties": {
+          "has_event": { "type": "boolean" },
+          "event_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["succeeded", "failed", "other"] },
+          "amount": { "type": "number" },
+          "currency": { "type": "string" },
+          "customer_email": { "type": "string" },
+          "customer_name": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node branch {
+    type: switch
+    label: "Route by outcome"
+    cases: ["failed", "succeeded", "skip"]
+    router: @ts {
+      const e = context.nodes.pick_next.output
+      if (!e.has_event) return 'skip'
+      if (e.kind === 'failed') return 'failed'
+      if (e.kind === 'succeeded') return 'succeeded'
+      return 'skip'
+    }
+  }
+
+  node dunning_email {
+    type: email
+    label: "Send dunning email"
+    from: "Billing <billing@example.com>"
+    to: @ts {
+      return context.nodes.pick_next.output.customer_email || 'billing@example.com'
+    }
+    subject: @ts {
+      return 'Your payment did not go through'
+    }
+    text: @ts {
+      const e = context.nodes.pick_next.output
+      const who = e.customer_name || 'there'
+      return 'Hi ' + who + ',\n\n'
+        + 'We could not process your payment of ' + e.amount + ' ' + e.currency.toUpperCase() + '.\n'
+        + 'Please update your payment details to keep your account active:\n'
+        + 'https://example.com/billing\n\n'
+        + 'If you already fixed this, you can ignore this email.\n\n'
+        + 'Thanks!'
+    }
+  }
+
+  node alert_slack {
+    type: http
+    label: "Slack: payment failed"
+    method: "POST"
+    url: @ts {
+      return context.secrets.payment_keys.SLACK_WEBHOOK_URL
+    }
+    headers: @ts {
+      return { 'Content-Type': 'application/json' }
+    }
+    body: @ts {
+      const e = context.nodes.pick_next.output
+      return {
+        text: ':rotating_light: Payment FAILED: '
+          + e.amount + ' ' + e.currency.toUpperCase()
+          + ' from ' + (e.customer_email || 'unknown customer')
+          + '. Dunning email sent.'
+      }
+    }
+    secrets: {
+      payment_keys: [SLACK_WEBHOOK_URL]
+    }
+    failurePolicy: { strategy: "retry", maxRetries: 2, backoffMs: 5000 }
+  }
+
+  node celebrate_slack {
+    type: http
+    label: "Slack: payment succeeded"
+    method: "POST"
+    url: @ts {
+      return context.secrets.payment_keys.SLACK_WEBHOOK_URL
+    }
+    headers: @ts {
+      return { 'Content-Type': 'application/json' }
+    }
+    body: @ts {
+      const e = context.nodes.pick_next.output
+      return {
+        text: ':moneybag: Payment received: '
+          + e.amount + ' ' + e.currency.toUpperCase()
+          + ' from ' + (e.customer_email || 'a customer')
+      }
+    }
+    secrets: {
+      payment_keys: [SLACK_WEBHOOK_URL]
+    }
+    failurePolicy: { strategy: "retry", maxRetries: 2, backoffMs: 5000 }
+  }
+
+  node skip_event {
+    type: code
+    label: "Nothing to do"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> read_done
+    read_done -> pick_next
+    pick_next -> branch
+    branch -["failed"]-> dunning_email
+    dunning_email -> alert_slack
+    branch -["succeeded"]-> celebrate_slack
+    branch -["skip"]-> skip_event
+  }
+}
+
+stream processed_payments {
+  label: "Processed payments"
+  description: "Which payment events have been handled, so each is handled exactly once."
+  workflow: process_payments
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["event_id", "kind", "outcome", "processed_at"],
+          "properties": {
+            "event_id": { "type": "string" },
+            "kind": { "type": "string" },
+            "outcome": { "type": "string", "enum": ["dunned", "celebrated", "skipped"] },
+            "processed_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.pick_next?.output?.has_event === true
+      }
+      prepare: @ts {
+        const e = context.nodes.pick_next.output
+        const outcome = context.output.alert_slack
+          ? 'dunned'
+          : (context.output.celebrate_slack ? 'celebrated' : 'skipped')
+        return {
+          event_id: e.event_id,
+          kind: e.kind,
+          outcome: outcome,
+          processed_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_payment_tick {
+  schedule:payment_tick -> process_payments
+  enabled: true
+}

@@ -1,0 +1,265 @@
+version: 1
+
+// A cover of Mailbrew / Feedly AI: add the sites you care about, get one
+// calm AI-summarized email every morning instead of twenty open tabs.
+
+form add_brew_source {
+  label: "Add Source"
+  description: "A site, blog, or changelog to include in your morning brew."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "title": "URL" },
+        "name": { "type": "string", "title": "Name" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule brew_daily {
+  label: "Morning brew"
+  cron: "0 7 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow save_source {
+  label: "Save Brew Source"
+
+  root {
+    type: code
+    label: "Normalize source"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": { "type": "string" },
+          "name": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const url = (context.nodes.root.input.url || '').trim()
+      return {
+        url: url,
+        name: context.nodes.root.input.name || url,
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow build_brew {
+  label: "Build Morning Brew"
+  description: "Scrapes every source, AI-summarizes what is new, and emails one digest."
+
+  root {
+    type: stream
+    label: "Read sources"
+    stream: brew_sources
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node dedupe {
+    type: code
+    label: "Unique sources"
+    code: @ts {
+      const entries = context.nodes.root.output || []
+      const unique = entries.filter((e, i, arr) => arr.map(x => x.url).indexOf(e.url) === i)
+      return { sources: unique.slice(0, 8), has_sources: unique.length > 0 }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["sources", "has_sources"],
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": { "type": "string" },
+                "name": { "type": "string" }
+              }
+            }
+          },
+          "has_sources": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anything to brew?"
+    cases: ["brew", "idle"]
+    router: @ts {
+      return context.nodes.dedupe.output.has_sources ? 'brew' : 'idle'
+    }
+  }
+
+  node read_each {
+    type: map
+    label: "Read each source"
+    items: @ts {
+      return context.nodes.dedupe.output.sources
+    }
+    maxItems: 8
+    concurrency: 2
+
+    subgraph {
+      root {
+        type: code
+        label: "Source in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+              "url": { "type": "string" },
+              "name": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node fetch {
+        type: scrape
+        label: "Scrape source"
+        url: @ts {
+          return context.nodes.root.output.url
+        }
+        onlyMainContent: true
+        formats: ["markdown"]
+      }
+
+      node summarize {
+        type: ai
+        label: "Summarize"
+        kind: text
+        model: "google/gemini-2.5-flash"
+        temperature: 0.3
+        maxTokens: 220
+        prompt: @ts {
+          return 'Summarize the most interesting and most recent items on this page in 2-3 plain-text bullet lines (start each with a dash). Skip navigation, ads, and anything older-looking. Under 70 words total.\n\n'
+            + JSON.stringify(context.nodes.fetch.output).slice(0, 12000)
+        }
+      }
+
+      node pack {
+        type: code
+        label: "Pack section"
+        code: @ts {
+          return {
+            name: context.nodes.root.output.name || context.nodes.root.output.url,
+            url: context.nodes.root.output.url,
+            summary: context.nodes.summarize.output
+          }
+        }
+      }
+
+      flow {
+        root -> fetch
+        fetch -> summarize
+        summarize -> pack
+      }
+    }
+  }
+
+  node compose {
+    type: code
+    label: "Compose digest"
+    code: @ts {
+      const rows = (context.nodes.read_each.output || []).map(r => (r as any).pack).filter(Boolean)
+      const sections = rows.map(r => r.name.toUpperCase() + ' (' + r.url + ')\n' + r.summary)
+      return {
+        brewed_at: new Date().toISOString().slice(0, 10),
+        sections: rows.length,
+        body: sections.join('\n\n')
+      }
+    }
+  }
+
+  node digest_email {
+    type: email
+    label: "Email the brew"
+    from: "Brew <brew@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      const c = context.nodes.compose.output
+      return 'Your brew for ' + c.brewed_at + ' (' + c.sections + ' sources)'
+    }
+    text: @ts {
+      return context.nodes.compose.output.body
+    }
+  }
+
+  node idle {
+    type: code
+    label: "No sources"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> dedupe
+    dedupe -> gate
+    gate -["brew"]-> read_each
+    gate -["idle"]-> idle
+    read_each -> compose
+    compose -> digest_email
+  }
+}
+
+stream brew_sources {
+  label: "Brew sources"
+  workflow: save_source
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["url", "name", "added_at"],
+          "properties": {
+            "url": { "type": "string" },
+            "name": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.url ?? '').indexOf('http') === 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+trigger on_source_added {
+  form:add_brew_source -> save_source
+  enabled: true
+}
+
+trigger on_brew_daily {
+  schedule:brew_daily -> build_brew
+  enabled: true
+}

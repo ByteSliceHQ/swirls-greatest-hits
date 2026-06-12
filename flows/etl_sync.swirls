@@ -1,0 +1,312 @@
+version: 1
+
+// n8n's bread and butter: scheduled ETL from a SaaS API into your own
+// Postgres. A while node paginates the API until it runs dry, a map node
+// upserts every row, and each run is logged to a stream. No n8n server
+// to host, no JSON workflow blobs - this file IS the workflow.
+
+secret etl_keys {
+  vars: [CRM_API_TOKEN, WAREHOUSE_DATABASE_URL]
+}
+
+postgres warehouse {
+  label: "Analytics warehouse"
+  secrets: etl_keys
+  connection: WAREHOUSE_DATABASE_URL
+
+  table contacts {
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["external_id", "email"],
+        "properties": {
+          "external_id": { "type": "string" },
+          "email": { "type": "string" },
+          "name": { "type": "string" },
+          "company": { "type": "string" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  }
+}
+
+schedule etl_tick {
+  label: "Hourly contact sync"
+  cron: "0 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow sync_contacts {
+  label: "Sync CRM Contacts"
+  description: "Paginates the CRM API with a while loop, then upserts every contact into the warehouse with a map node."
+
+  root {
+    type: code
+    label: "Start sync"
+    code: @ts {
+      return { started_at: new Date().toISOString() }
+    }
+  }
+
+  node fetch_pages {
+    type: while
+    label: "Paginate CRM API"
+    description: "Fetches pages until the API reports no more, accumulating contacts in the loop state."
+
+    input: @ts {
+      return { page: 1, contacts: [] }
+    }
+
+    condition: @ts {
+      return context.iteration.previous?.collect?.has_more ?? true
+    }
+
+    update: @ts {
+      const c = context.iteration.previous?.collect
+      return {
+        page: (c?.page ?? 0) + 1,
+        contacts: c?.contacts ?? []
+      }
+    }
+
+    maxIterations: 20
+
+    subgraph {
+      root {
+        type: code
+        label: "Page state"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["page", "contacts"],
+            "properties": {
+              "page": { "type": "number" },
+              "contacts": { "type": "array" }
+            },
+            "additionalProperties": false
+          }
+        }
+        code: @ts {
+          return context.iteration.input
+        }
+      }
+
+      node fetch_page {
+        type: http
+        label: "Fetch one page"
+        method: "GET"
+        url: @ts {
+          return 'https://api.example-crm.com/v1/contacts?per_page=100&page=' + context.nodes.root.output.page
+        }
+        headers: @ts {
+          return {
+            Authorization: 'Bearer ' + context.secrets.etl_keys.CRM_API_TOKEN
+          }
+        }
+        secrets: {
+          etl_keys: [CRM_API_TOKEN]
+        }
+        failurePolicy: { strategy: "retry", maxRetries: 2, backoffMs: 5000 }
+      }
+
+      node collect {
+        type: code
+        label: "Accumulate page"
+        code: @ts {
+          const state = context.nodes.root.output
+          const res = context.nodes.fetch_page.output as any
+          const items = (res && res.data) ? res.data : []
+          return {
+            page: state.page,
+            contacts: state.contacts.concat(items),
+            has_more: Boolean(res && res.has_more)
+          }
+        }
+      }
+
+      flow {
+        root -> fetch_page
+        fetch_page -> collect
+      }
+    }
+  }
+
+  node shape_rows {
+    type: code
+    label: "Transform contacts"
+    code: @ts {
+      const last = context.nodes.fetch_pages.output.lastOutput
+      const raw = (last?.collect?.contacts ?? []) as any[]
+      const rows = raw
+        .map(c => {
+          return {
+            external_id: String(c.id || c.external_id || ''),
+            email: String(c.email || '').toLowerCase().trim(),
+            name: String(c.name || c.full_name || ''),
+            company: String(c.company || c.organization || ''),
+            updated_at: String(c.updated_at || new Date().toISOString())
+          }
+        })
+        .filter(c => c.external_id.length > 0 && c.email.indexOf('@') > 0)
+      return {
+        rows: rows,
+        total: rows.length,
+        pages: last?.collect?.page ?? 0
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["rows", "total", "pages"],
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "external_id": { "type": "string" },
+                "email": { "type": "string" },
+                "name": { "type": "string" },
+                "company": { "type": "string" },
+                "updated_at": { "type": "string" }
+              }
+            }
+          },
+          "total": { "type": "number" },
+          "pages": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node upsert_each {
+    type: map
+    label: "Upsert every contact"
+    items: @ts {
+      return context.nodes.shape_rows.output.rows
+    }
+    maxItems: 2000
+    concurrency: 5
+
+    subgraph {
+      root {
+        type: code
+        label: "Row in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["external_id", "email"],
+            "properties": {
+              "external_id": { "type": "string" },
+              "email": { "type": "string" },
+              "name": { "type": "string" },
+              "company": { "type": "string" },
+              "updated_at": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node write_row {
+        type: postgres
+        label: "Upsert contact"
+        postgres: warehouse
+
+        insert: @sql {
+          INSERT INTO contacts (external_id, email, name, company, updated_at)
+          VALUES ({{external_id}}, {{email}}, {{name}}, {{company}}, {{updated_at}})
+          ON CONFLICT (external_id) DO UPDATE SET
+            email = EXCLUDED.email,
+            name = EXCLUDED.name,
+            company = EXCLUDED.company,
+            updated_at = EXCLUDED.updated_at
+        }
+
+        params: @ts {
+          const r = context.nodes.root.output
+          return {
+            external_id: r.external_id,
+            email: r.email,
+            name: r.name,
+            company: r.company,
+            updated_at: r.updated_at
+          }
+        }
+      }
+
+      flow {
+        root -> write_row
+      }
+    }
+  }
+
+  node run_report {
+    type: code
+    label: "Run report"
+    code: @ts {
+      const t = context.nodes.shape_rows.output
+      return {
+        synced: t.total,
+        pages: t.pages,
+        finished_at: new Date().toISOString()
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["synced", "pages", "finished_at"],
+        "properties": {
+          "synced": { "type": "number" },
+          "pages": { "type": "number" },
+          "finished_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  flow {
+    root -> fetch_pages
+    fetch_pages -> shape_rows
+    shape_rows -> upsert_each
+    upsert_each -> run_report
+  }
+}
+
+stream sync_runs {
+  label: "Sync run history"
+  description: "One record per ETL run: rows synced, pages fetched, when."
+  workflow: sync_contacts
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["synced", "pages", "finished_at"],
+          "properties": {
+            "synced": { "type": "number" },
+            "pages": { "type": "number" },
+            "finished_at": { "type": "string" }
+          }
+        }
+      }
+      prepare: @ts {
+        return context.output.run_report!
+      }
+    }
+  }
+}
+
+trigger on_etl_tick {
+  schedule:etl_tick -> sync_contacts
+  enabled: true
+}

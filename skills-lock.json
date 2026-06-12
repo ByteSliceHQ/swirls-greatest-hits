@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "swirls-lang": {
+      "source": "byteslicehq/swirls",
+      "sourceType": "github",
+      "skillPath": "skills/swirls-lang/SKILL.md",
+      "computedHash": "eeb04c30091e9a515c9c590d615f7630b46b56d74cddd291a253dd4797bbb4c2"
+    }
+  }
+}

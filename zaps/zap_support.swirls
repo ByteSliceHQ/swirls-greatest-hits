@@ -1,0 +1,275 @@
+version: 1
+
+// Zap: support message -> AI triage -> urgent tickets escalate to the
+// on-call inbox immediately; everything else gets an AI-drafted reply
+// that a HUMAN approves (or edits) before it is sent. This is the step
+// Zapier cannot do natively: a real pause-for-approval in the middle
+// of an automation.
+
+schedule support_tick {
+  label: "Support zap tick"
+  cron: "*/5 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow process_support {
+  label: "Triage Support Messages"
+  description: "AI-triages each new support message, escalates urgent ones, and drafts human-approved replies for the rest."
+
+  root {
+    type: stream
+    label: "Read support topic"
+    stream: support_events
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_done {
+    type: stream
+    label: "Read processed log"
+    stream: processed_support
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node pick_next {
+    type: code
+    label: "Select next ticket"
+    code: @ts {
+      const tickets = context.nodes.root.output || []
+      const doneIds = (context.nodes.read_done.output || []).map(r => r.event_id)
+      const fresh = tickets.filter(t => doneIds.indexOf(t.event_id) < 0)
+      const next = fresh.length > 0 ? fresh[fresh.length - 1] : null
+      return {
+        has_ticket: next !== null,
+        event_id: next ? next.event_id : '',
+        from_email: next ? next.from_email : '',
+        subject: next ? next.subject : '',
+        body: next ? next.body : ''
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_ticket", "event_id", "from_email", "subject", "body"],
+        "properties": {
+          "has_ticket": { "type": "boolean" },
+          "event_id": { "type": "string" },
+          "from_email": { "type": "string" },
+          "subject": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anything to triage?"
+    cases: ["handle", "idle"]
+    router: @ts {
+      return context.nodes.pick_next.output.has_ticket ? 'handle' : 'idle'
+    }
+  }
+
+  node triage {
+    type: ai
+    label: "AI triage"
+    kind: object
+    model: "google/gemini-2.5-flash"
+    temperature: 0.2
+    prompt: @ts {
+      const t = context.nodes.pick_next.output
+      return 'Triage this support message. urgent means: outage, data loss, security concern, billing dispute, or a clearly angry customer threatening to leave. Everything else is normal.\n\n'
+        + 'Subject: ' + t.subject + '\n'
+        + 'From: ' + t.from_email + '\n'
+        + 'Message:\n' + t.body
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["urgency", "sentiment", "category", "summary"],
+        "properties": {
+          "urgency": { "type": "string", "enum": ["urgent", "normal"] },
+          "sentiment": { "type": "string", "enum": ["angry", "neutral", "happy"] },
+          "category": { "type": "string" },
+          "summary": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node severity {
+    type: switch
+    label: "Escalate or reply"
+    cases: ["escalate", "reply"]
+    router: @ts {
+      return context.nodes.triage.output.urgency === 'urgent' ? 'escalate' : 'reply'
+    }
+  }
+
+  node escalate {
+    type: email
+    label: "Escalate to on-call"
+    from: "Swirls Zaps <zaps@example.com>"
+    to: "oncall@example.com"
+    subject: @ts {
+      return 'URGENT support ticket: ' + context.nodes.pick_next.output.subject
+    }
+    text: @ts {
+      const t = context.nodes.pick_next.output
+      const a = context.nodes.triage.output
+      return 'Urgency: ' + a.urgency + ' | Sentiment: ' + a.sentiment + ' | Category: ' + a.category + '\n'
+        + 'Summary: ' + a.summary + '\n\n'
+        + 'From: ' + t.from_email + '\n'
+        + 'Subject: ' + t.subject + '\n\n'
+        + t.body
+    }
+  }
+
+  node draft_reply {
+    type: ai
+    label: "Draft reply"
+    kind: text
+    model: "google/gemini-2.5-flash"
+    temperature: 0.5
+    maxTokens: 400
+    prompt: @ts {
+      const t = context.nodes.pick_next.output
+      const a = context.nodes.triage.output
+      return 'Write a short, warm, plain-text support reply to the message below. Acknowledge the issue, give one concrete next step, and sign off as the Support Team. No placeholders like [name]; if you do not know something, do not invent it.\n\n'
+        + 'Category: ' + a.category + '. Sentiment: ' + a.sentiment + '.\n'
+        + 'From: ' + t.from_email + '\n'
+        + 'Subject: ' + t.subject + '\n'
+        + 'Message:\n' + t.body
+    }
+    review: {
+      enabled: true
+      title: "Approve support reply"
+      description: "AI drafted this reply. Approve to send, edit it first, or reject to drop it."
+      content: "The reply will be emailed to the customer exactly as approved. Use the edited reply field to override the draft."
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["approved"],
+          "properties": {
+            "approved": { "type": "boolean", "title": "Send this reply" },
+            "edited_reply": { "type": "string", "title": "Edited reply (overrides the draft)" },
+            "feedback": { "type": "string", "title": "Feedback" }
+          },
+          "additionalProperties": false
+        }
+      }
+      actions: [
+        { id: "approve", label: "Send it", outcome: "approve" },
+        { id: "reject", label: "Drop it", outcome: "reject" }
+      ]
+    }
+  }
+
+  node send_or_drop {
+    type: switch
+    label: "Approved?"
+    cases: ["send", "drop"]
+    router: @ts {
+      return context.reviews.draft_reply?.approved === true ? 'send' : 'drop'
+    }
+  }
+
+  node send_reply {
+    type: email
+    label: "Send reply"
+    from: "Support <support@example.com>"
+    to: @ts {
+      return context.nodes.pick_next.output.from_email || 'support@example.com'
+    }
+    subject: @ts {
+      return 'Re: ' + context.nodes.pick_next.output.subject
+    }
+    text: @ts {
+      const edited = context.reviews.draft_reply?.edited_reply || ''
+      return edited.length > 0 ? edited : context.nodes.draft_reply.output
+    }
+  }
+
+  node drop {
+    type: code
+    label: "Reply dropped"
+    code: @ts {
+      return { dropped: true, feedback: context.reviews.draft_reply?.feedback || '' }
+    }
+  }
+
+  node idle {
+    type: code
+    label: "No new tickets"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> read_done
+    read_done -> pick_next
+    pick_next -> gate
+    gate -["handle"]-> triage
+    gate -["idle"]-> idle
+    triage -> severity
+    severity -["escalate"]-> escalate
+    severity -["reply"]-> draft_reply
+    draft_reply -> send_or_drop
+    send_or_drop -["send"]-> send_reply
+    send_or_drop -["drop"]-> drop
+  }
+}
+
+stream processed_support {
+  label: "Processed support tickets"
+  description: "Which support events have been handled and what happened to them."
+  workflow: process_support
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["event_id", "urgency", "action", "processed_at"],
+          "properties": {
+            "event_id": { "type": "string" },
+            "urgency": { "type": "string" },
+            "action": { "type": "string", "enum": ["escalated", "replied", "dropped"] },
+            "processed_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.pick_next?.output?.has_ticket === true
+      }
+      prepare: @ts {
+        const t = context.nodes.pick_next.output
+        const action = context.output.escalate
+          ? 'escalated'
+          : (context.output.send_reply ? 'replied' : 'dropped')
+        return {
+          event_id: t.event_id,
+          urgency: context.nodes.triage?.output?.urgency ?? 'unknown',
+          action: action,
+          processed_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_support_tick {
+  schedule:support_tick -> process_support
+  enabled: true
+}

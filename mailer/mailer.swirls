@@ -1,0 +1,583 @@
+version: 1
+
+// A cover of Mailchimp / ConvertKit: a PUBLIC signup form grows the list,
+// campaigns are AI-drafted from a brief and human-approved before they
+// can send, and a 15-minute tick broadcasts each approved campaign to
+// every subscriber (minus unsubscribes) exactly once.
+
+form signup_form {
+  label: "Newsletter Signup"
+  description: "Public signup endpoint. Embed or link from anywhere."
+  visibility: public
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["email"],
+      "properties": {
+        "email": { "type": "string", "title": "Email" },
+        "name": { "type": "string", "title": "Name" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+form unsubscribe_form {
+  label: "Unsubscribe"
+  description: "Public one-field unsubscribe. Linked from every send."
+  visibility: public
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["email"],
+      "properties": {
+        "email": { "type": "string", "title": "Email" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+form compose_campaign {
+  label: "Compose Campaign"
+  description: "Give the AI a brief; approve the draft before it can send."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["brief"],
+      "properties": {
+        "brief": { "type": "string", "title": "What is this email about?" },
+        "tone": { "type": "string", "title": "Tone (optional)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule send_tick {
+  label: "Broadcast tick"
+  cron: "*/15 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow add_subscriber {
+  label: "Add Subscriber"
+
+  root {
+    type: code
+    label: "Normalize signup"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string" },
+          "name": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email", "name", "valid", "joined_at"],
+        "properties": {
+          "email": { "type": "string" },
+          "name": { "type": "string" },
+          "valid": { "type": "boolean" },
+          "joined_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const email = (context.nodes.root.input.email || '').toLowerCase().trim()
+      return {
+        email: email,
+        name: context.nodes.root.input.name || '',
+        valid: email.indexOf('@') > 0 && email.indexOf('.') > 0,
+        joined_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow remove_subscriber {
+  label: "Unsubscribe"
+
+  root {
+    type: code
+    label: "Normalize unsubscribe"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["email", "removed_at"],
+        "properties": {
+          "email": { "type": "string" },
+          "removed_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        email: (context.nodes.root.input.email || '').toLowerCase().trim(),
+        removed_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow draft_campaign {
+  label: "Draft Campaign"
+  description: "AI writes the campaign from a brief; a human approves or edits it into the send queue."
+
+  root {
+    type: code
+    label: "Take brief"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["brief"],
+        "properties": {
+          "brief": { "type": "string" },
+          "tone": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["brief", "tone"],
+        "properties": {
+          "brief": { "type": "string" },
+          "tone": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        brief: (context.nodes.root.input.brief || '').trim(),
+        tone: context.nodes.root.input.tone || 'friendly and direct'
+      }
+    }
+  }
+
+  node write_campaign {
+    type: ai
+    label: "AI draft"
+    kind: object
+    model: "google/gemini-2.5-flash"
+    temperature: 0.7
+    prompt: @ts {
+      const b = context.nodes.root.output
+      return 'Write an email newsletter campaign from this brief. Tone: ' + b.tone + '.\n'
+        + 'Plain text only, no markdown. Short paragraphs. One clear call to action. Do not invent facts not in the brief. The greeting must be exactly: Hi {name},\n\n'
+        + 'Brief:\n' + b.brief
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["subject", "body"],
+        "properties": {
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "preview_text": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node assemble {
+    type: code
+    label: "Assemble campaign"
+    code: @ts {
+      const d = context.nodes.write_campaign.output
+      return {
+        campaign_id: 'cmp_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1000000).toString(36),
+        subject: d.subject,
+        body: d.body,
+        created_at: new Date().toISOString()
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["campaign_id", "subject", "body", "created_at"],
+        "properties": {
+          "campaign_id": { "type": "string" },
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "created_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    review: {
+      enabled: true
+      title: "Approve campaign before it queues"
+      description: "Approved campaigns are broadcast to the whole list on the next 15-minute tick."
+      content: "Review subject and body. Use the override fields to edit before sending."
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["approved"],
+          "properties": {
+            "approved": { "type": "boolean", "title": "Queue for sending" },
+            "subject_override": { "type": "string", "title": "Subject override" },
+            "body_override": { "type": "string", "title": "Body override" }
+          },
+          "additionalProperties": false
+        }
+      }
+      actions: [
+        { id: "approve", label: "Queue it", outcome: "approve" },
+        { id: "reject", label: "Discard", outcome: "reject" }
+      ]
+    }
+  }
+
+  flow {
+    root -> write_campaign
+    write_campaign -> assemble
+  }
+}
+
+workflow send_campaigns {
+  label: "Broadcast Campaigns"
+  description: "Sends the oldest unsent approved campaign to every active subscriber."
+
+  root {
+    type: stream
+    label: "Read campaign queue"
+    stream: campaign_queue
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_sent {
+    type: stream
+    label: "Read send log"
+    stream: sent_log
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_subscribers {
+    type: stream
+    label: "Read subscribers"
+    stream: subscribers
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_unsubscribes {
+    type: stream
+    label: "Read unsubscribes"
+    stream: unsubscribes
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node build_batch {
+    type: code
+    label: "Pick campaign and recipients"
+    code: @ts {
+      const campaigns = context.nodes.root.output || []
+      const sentIds = (context.nodes.read_sent.output || []).map(s => s.campaign_id)
+      const pending = campaigns.filter(c => sentIds.indexOf(c.campaign_id) < 0)
+      const campaign = pending.length > 0 ? pending[pending.length - 1] : null
+      const gone = (context.nodes.read_unsubscribes.output || []).map(u => u.email)
+      const subs = context.nodes.read_subscribers.output || []
+      const recipients = subs
+        .filter((s, i, arr) => arr.map(x => x.email).indexOf(s.email) === i)
+        .filter(s => gone.indexOf(s.email) < 0)
+      return {
+        has_campaign: campaign !== null,
+        campaign_id: campaign ? campaign.campaign_id : '',
+        subject: campaign ? campaign.subject : '',
+        body: campaign ? campaign.body : '',
+        recipients: campaign ? recipients : []
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_campaign", "campaign_id", "subject", "body", "recipients"],
+        "properties": {
+          "has_campaign": { "type": "boolean" },
+          "campaign_id": { "type": "string" },
+          "subject": { "type": "string" },
+          "body": { "type": "string" },
+          "recipients": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "email": { "type": "string" },
+                "name": { "type": "string" }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node deliver_each {
+    type: map
+    label: "Send to each subscriber"
+    items: @ts {
+      return context.nodes.build_batch.output.recipients
+    }
+    maxItems: 500
+    concurrency: 5
+
+    subgraph {
+      root {
+        type: code
+        label: "Recipient in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["email"],
+            "properties": {
+              "email": { "type": "string" },
+              "name": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node deliver {
+        type: email
+        label: "Send"
+        from: "Newsletter <news@example.com>"
+        to: @ts {
+          return context.nodes.root.output.email
+        }
+        subject: @ts {
+          return context.nodes.build_batch.output.subject
+        }
+        text: @ts {
+          const name = context.nodes.root.output.name || 'there'
+          const body = context.nodes.build_batch.output.body.split('{name}').join(name)
+          return body
+            + '\n\n--\nUnsubscribe any time: https://example.com/unsubscribe'
+        }
+      }
+
+      flow {
+        root -> deliver
+      }
+    }
+  }
+
+  node tally_send {
+    type: code
+    label: "Tally send"
+    code: @ts {
+      const b = context.nodes.build_batch.output
+      return {
+        campaign_id: b.campaign_id,
+        subject: b.subject,
+        recipients: b.recipients.length,
+        sent_at: new Date().toISOString()
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["campaign_id", "subject", "recipients", "sent_at"],
+        "properties": {
+          "campaign_id": { "type": "string" },
+          "subject": { "type": "string" },
+          "recipients": { "type": "number" },
+          "sent_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  flow {
+    root -> read_sent
+    read_sent -> read_subscribers
+    read_subscribers -> read_unsubscribes
+    read_unsubscribes -> build_batch
+    build_batch -> deliver_each
+    deliver_each -> tally_send
+  }
+}
+
+stream subscribers {
+  label: "Subscribers"
+  workflow: add_subscriber
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["email", "name", "joined_at"],
+          "properties": {
+            "email": { "type": "string" },
+            "name": { "type": "string" },
+            "joined_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.output.root?.valid === true
+      }
+      prepare: @ts {
+        const s = context.output.root!
+        return { email: s.email, name: s.name, joined_at: s.joined_at }
+      }
+    }
+  }
+}
+
+stream unsubscribes {
+  label: "Unsubscribes"
+  workflow: remove_subscriber
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["email", "removed_at"],
+          "properties": {
+            "email": { "type": "string" },
+            "removed_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.email ?? '').indexOf('@') > 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream campaign_queue {
+  label: "Approved campaigns"
+  workflow: draft_campaign
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["campaign_id", "subject", "body", "created_at"],
+          "properties": {
+            "campaign_id": { "type": "string" },
+            "subject": { "type": "string" },
+            "body": { "type": "string" },
+            "created_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.reviews.assemble?.approved === true
+      }
+      prepare: @ts {
+        const c = context.output.assemble!
+        const subjectOverride = context.reviews.assemble?.subject_override || ''
+        const bodyOverride = context.reviews.assemble?.body_override || ''
+        return {
+          campaign_id: c.campaign_id,
+          subject: subjectOverride.length > 0 ? subjectOverride : c.subject,
+          body: bodyOverride.length > 0 ? bodyOverride : c.body,
+          created_at: c.created_at
+        }
+      }
+    }
+  }
+}
+
+stream sent_log {
+  label: "Send log"
+  workflow: send_campaigns
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["campaign_id", "subject", "recipients", "sent_at"],
+          "properties": {
+            "campaign_id": { "type": "string" },
+            "subject": { "type": "string" },
+            "recipients": { "type": "number" },
+            "sent_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.build_batch?.output?.has_campaign === true
+      }
+      prepare: @ts {
+        return context.output.tally_send!
+      }
+    }
+  }
+}
+
+trigger on_signup {
+  form:signup_form -> add_subscriber
+  enabled: true
+}
+
+trigger on_unsubscribe {
+  form:unsubscribe_form -> remove_subscriber
+  enabled: true
+}
+
+trigger on_compose {
+  form:compose_campaign -> draft_campaign
+  enabled: true
+}
+
+trigger on_send_tick {
+  schedule:send_tick -> send_campaigns
+  enabled: true
+}

@@ -1,0 +1,470 @@
+version: 1
+
+// A cover of Trustpilot-style review ops: watch your public review pages, AI
+// extracts new reviews each morning, drafts a response to every
+// negative one, a human approves the batch, and the team gets the
+// ready-to-post responses. Seen-keys in a stream keep it exactly-once.
+
+form add_review_page {
+  label: "Watch a Review Page"
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "title": "Public review page URL" },
+        "platform": { "type": "string", "title": "Platform (Trustpilot, G2, ...)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule reviews_tick {
+  label: "Daily review scan"
+  cron: "0 8 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow save_review_page {
+  label: "Save Review Page"
+
+  root {
+    type: code
+    label: "Normalize page"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": { "type": "string" },
+          "platform": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        url: (context.nodes.root.input.url || '').trim(),
+        platform: context.nodes.root.input.platform || 'review site',
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow scan_reviews {
+  label: "Scan Reviews"
+  description: "Scrapes each watched page, extracts new reviews, drafts responses to negatives, and ships the approved batch to the team."
+
+  root {
+    type: stream
+    label: "Read watched pages"
+    stream: review_pages
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_seen {
+    type: stream
+    label: "Read seen reviews"
+    stream: review_log
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node dedupe {
+    type: code
+    label: "Unique pages"
+    code: @ts {
+      const entries = context.nodes.root.output || []
+      const unique = entries.filter((e, i, arr) => arr.map(x => x.url).indexOf(e.url) === i)
+      return { pages: unique.slice(0, 5), has_pages: unique.length > 0 }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anything to scan?"
+    cases: ["scan", "idle"]
+    router: @ts {
+      return context.nodes.dedupe.output.has_pages ? 'scan' : 'idle'
+    }
+  }
+
+  node scan_each {
+    type: map
+    label: "Scrape each page"
+    items: @ts {
+      return context.nodes.dedupe.output.pages
+    }
+    maxItems: 5
+    concurrency: 2
+
+    subgraph {
+      root {
+        type: code
+        label: "Page in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+              "url": { "type": "string" },
+              "platform": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node fetch {
+        type: scrape
+        label: "Scrape reviews"
+        url: @ts {
+          return context.nodes.root.output.url
+        }
+        onlyMainContent: true
+        formats: ["markdown"]
+      }
+
+      node extract {
+        type: ai
+        label: "Extract reviews"
+        kind: object
+        model: "google/gemini-2.5-flash"
+        temperature: 0.1
+        prompt: @ts {
+          return 'Extract the individual customer reviews visible in this scraped review page. For each: the reviewer display name (as shown), star rating 1-5, and the review text. Skip the aggregate score and any business replies.\n\n'
+            + JSON.stringify(context.nodes.fetch.output).slice(0, 14000)
+        }
+        schema: @json {
+          {
+            "type": "object",
+            "required": ["reviews"],
+            "properties": {
+              "reviews": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["author", "rating", "text"],
+                  "properties": {
+                    "author": { "type": "string" },
+                    "rating": { "type": "number" },
+                    "text": { "type": "string" }
+                  }
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+
+      node pack {
+        type: code
+        label: "Pack page result"
+        code: @ts {
+          return {
+            platform: context.nodes.root.output.platform,
+            url: context.nodes.root.output.url,
+            reviews: context.nodes.extract.output.reviews
+          }
+        }
+      }
+
+      flow {
+        root -> fetch
+        fetch -> extract
+        extract -> pack
+      }
+    }
+  }
+
+  node sift {
+    type: code
+    label: "Find new reviews"
+    code: @ts {
+      const pages = (context.nodes.scan_each.output || []).map(r => (r as any).pack).filter(Boolean)
+      const seen = (context.nodes.read_seen.output || []).flatMap(r => r.seen_keys || [])
+      const fresh = []
+      for (const page of pages) {
+        for (const rv of (page.reviews || [])) {
+          const key = (rv.author + '|' + rv.rating + '|' + rv.text.slice(0, 40)).toLowerCase()
+          if (seen.indexOf(key) >= 0) continue
+          fresh.push({
+            key: key,
+            platform: page.platform,
+            author: rv.author,
+            rating: rv.rating,
+            text: rv.text
+          })
+        }
+      }
+      const negatives = fresh.filter(r => r.rating <= 3).slice(0, 5)
+      return {
+        new_count: fresh.length,
+        new_keys: fresh.map(f => f.key),
+        negatives: negatives,
+        has_negatives: negatives.length > 0,
+        avg_rating: fresh.length > 0 ? Math.round((fresh.reduce((a, r) => a + r.rating, 0) / fresh.length) * 10) / 10 : 0
+      }
+    }
+  }
+
+  node respond_gate {
+    type: switch
+    label: "Negatives to answer?"
+    cases: ["respond", "log_only"]
+    router: @ts {
+      return context.nodes.sift.output.has_negatives ? 'respond' : 'log_only'
+    }
+  }
+
+  node respond_each {
+    type: map
+    label: "Draft response per negative"
+    items: @ts {
+      return context.nodes.sift.output.negatives
+    }
+    maxItems: 5
+    concurrency: 2
+
+    subgraph {
+      root {
+        type: code
+        label: "Review in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["author", "rating", "text"],
+            "properties": {
+              "key": { "type": "string" },
+              "platform": { "type": "string" },
+              "author": { "type": "string" },
+              "rating": { "type": "number" },
+              "text": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node compose_response {
+        type: ai
+        label: "Draft response"
+        kind: text
+        model: "google/gemini-2.5-flash"
+        temperature: 0.5
+        maxTokens: 250
+        prompt: @ts {
+          const r = context.nodes.root.output
+          return 'Write a public business response to this ' + r.rating + '-star review on ' + (r.platform || 'a review site') + '. Acknowledge the specific complaint, no excuses, state one concrete remedy, invite them to support@example.com. Under 90 words, plain text, no placeholders.\n\n'
+            + 'Review by ' + r.author + ':\n' + r.text
+        }
+      }
+
+      node pack_response {
+        type: code
+        label: "Pack response"
+        code: @ts {
+          const r = context.nodes.root.output
+          return {
+            platform: r.platform,
+            author: r.author,
+            rating: r.rating,
+            review_text: r.text,
+            draft: context.nodes.compose_response.output
+          }
+        }
+      }
+
+      flow {
+        root -> compose_response
+        compose_response -> pack_response
+      }
+    }
+  }
+
+  node bundle {
+    type: code
+    label: "Bundle for approval"
+    code: @ts {
+      const drafts = (context.nodes.respond_each.output || []).map(r => (r as any).pack_response).filter(Boolean)
+      return { drafts: drafts, count: drafts.length }
+    }
+    review: {
+      enabled: true
+      title: "Approve review responses"
+      description: "Approved drafts are emailed to the team for posting."
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["approved"],
+          "properties": {
+            "approved": { "type": "boolean", "title": "Ship this batch" },
+            "notes": { "type": "string", "title": "Notes for the team" }
+          },
+          "additionalProperties": false
+        }
+      }
+      actions: [
+        { id: "approve", label: "Ship batch", outcome: "approve" },
+        { id: "reject", label: "Discard", outcome: "reject" }
+      ]
+    }
+  }
+
+  node ship_gate {
+    type: switch
+    label: "Batch approved?"
+    cases: ["ship", "discard"]
+    router: @ts {
+      return context.reviews.bundle?.approved === true ? 'ship' : 'discard'
+    }
+  }
+
+  node send_team {
+    type: email
+    label: "Email response batch"
+    from: "Review Ops <reviews@example.com>"
+    to: "team@example.com"
+    subject: @ts {
+      return 'Review responses ready to post: ' + context.nodes.bundle.output.count
+    }
+    text: @ts {
+      const notes = context.reviews.bundle?.notes || ''
+      const blocks = context.nodes.bundle.output.drafts.map(d => {
+        return '== ' + d.rating + ' stars by ' + d.author + ' on ' + d.platform + ' ==\n'
+          + 'Review: ' + d.review_text.slice(0, 200) + '\n\n'
+          + 'Response to post:\n' + d.draft
+      })
+      return (notes.length > 0 ? 'Notes: ' + notes + '\n\n' : '') + blocks.join('\n\n')
+    }
+  }
+
+  node discard {
+    type: code
+    label: "Batch discarded"
+    code: @ts {
+      return { discarded: true }
+    }
+  }
+
+  node log_only {
+    type: code
+    label: "No negatives"
+    code: @ts {
+      return { all_clear: true }
+    }
+  }
+
+  node idle {
+    type: code
+    label: "No pages"
+    code: @ts {
+      return { skipped: true }
+    }
+  }
+
+  flow {
+    root -> read_seen
+    read_seen -> dedupe
+    dedupe -> gate
+    gate -["scan"]-> scan_each
+    gate -["idle"]-> idle
+    scan_each -> sift
+    sift -> respond_gate
+    respond_gate -["respond"]-> respond_each
+    respond_gate -["log_only"]-> log_only
+    respond_each -> bundle
+    bundle -> ship_gate
+    ship_gate -["ship"]-> send_team
+    ship_gate -["discard"]-> discard
+  }
+}
+
+stream review_pages {
+  label: "Watched review pages"
+  workflow: save_review_page
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["url", "platform", "added_at"],
+          "properties": {
+            "url": { "type": "string" },
+            "platform": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.url ?? '').indexOf('http') === 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream review_log {
+  label: "Seen reviews"
+  workflow: scan_reviews
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["seen_keys", "new_count", "avg_rating", "scanned_at"],
+          "properties": {
+            "seen_keys": { "type": "array", "items": { "type": "string" } },
+            "new_count": { "type": "number" },
+            "avg_rating": { "type": "number" },
+            "scanned_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.nodes.sift?.output?.new_count ?? 0) > 0
+      }
+      prepare: @ts {
+        const s = context.nodes.sift.output
+        return {
+          seen_keys: s.new_keys,
+          new_count: s.new_count,
+          avg_rating: s.avg_rating,
+          scanned_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_review_page_added {
+  form:add_review_page -> save_review_page
+  enabled: true
+}
+
+trigger on_reviews_tick {
+  schedule:reviews_tick -> scan_reviews
+  enabled: true
+}

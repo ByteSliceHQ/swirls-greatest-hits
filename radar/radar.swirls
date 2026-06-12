@@ -1,0 +1,427 @@
+version: 1
+
+// A cover of Mention / Brand24 / Google Alerts: track keywords, sweep the
+// web every 6 hours with multi-query search, AI-classify sentiment,
+// alert immediately on notable or negative mentions, and ship a weekly
+// share-of-voice brief.
+
+form add_keyword {
+  label: "Track a Keyword"
+  description: "Brand, product, competitor, or founder name to monitor."
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["keyword"],
+      "properties": {
+        "keyword": { "type": "string", "title": "Keyword" },
+        "note": { "type": "string", "title": "Why track this? (optional)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule radar_tick {
+  label: "Mention sweep"
+  cron: "0 */6 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+schedule radar_weekly {
+  label: "Weekly brand brief"
+  cron: "0 9 * * 5"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow add_term {
+  label: "Add Tracked Keyword"
+
+  root {
+    type: code
+    label: "Normalize keyword"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["keyword"],
+        "properties": {
+          "keyword": { "type": "string" },
+          "note": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    outputSchema: @json {
+      {
+        "type": "object",
+        "required": ["keyword", "note", "added_at"],
+        "properties": {
+          "keyword": { "type": "string" },
+          "note": { "type": "string" },
+          "added_at": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        keyword: (context.nodes.root.input.keyword || '').trim(),
+        note: context.nodes.root.input.note || '',
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow scan_mentions {
+  label: "Scan for Mentions"
+  description: "Multi-query web sweep per keyword, AI sentiment classification, instant alert on notable or negative mentions."
+
+  root {
+    type: stream
+    label: "Read keywords"
+    stream: keywords
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node dedupe {
+    type: code
+    label: "Unique keywords"
+    code: @ts {
+      const entries = context.nodes.root.output || []
+      const unique = entries.filter((e, i, arr) => arr.map(x => x.keyword.toLowerCase()).indexOf(e.keyword.toLowerCase()) === i)
+      return { terms: unique.slice(0, 8) }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["terms"],
+        "properties": {
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "keyword": { "type": "string" },
+                "note": { "type": "string" }
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node sweep_each {
+    type: map
+    label: "Sweep each keyword"
+    items: @ts {
+      return context.nodes.dedupe.output.terms
+    }
+    maxItems: 8
+    concurrency: 2
+
+    subgraph {
+      root {
+        type: code
+        label: "Keyword in"
+        inputSchema: @json {
+          {
+            "type": "object",
+            "required": ["keyword"],
+            "properties": {
+              "keyword": { "type": "string" },
+              "note": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+        code: @ts {
+          return context.iteration.item
+        }
+      }
+
+      node hunt {
+        type: parallel
+        label: "Search for mentions"
+        operation: search
+        objective: @ts {
+          return 'Find recent web mentions, reviews, and discussions of: ' + context.nodes.root.output.keyword
+        }
+        searchQueries: @ts {
+          const k = context.nodes.root.output.keyword
+          return [k, k + ' review', k + ' reddit', k + ' alternative']
+        }
+      }
+
+      node assess {
+        type: ai
+        label: "Classify mentions"
+        kind: object
+        model: "google/gemini-2.5-flash"
+        temperature: 0.2
+        prompt: @ts {
+          const k = context.nodes.root.output.keyword
+          const results = JSON.stringify(context.nodes.hunt.output).slice(0, 14000)
+          return 'From these web search results about ' + k + ', extract distinct mentions. For each: where it appeared (source_hint), a one-line summary, sentiment, and whether it is notable (high-traffic source, strong opinion, or competitive comparison). Ignore the brand marketing its own pages.\n\n'
+            + results
+        }
+        schema: @json {
+          {
+            "type": "object",
+            "required": ["mentions"],
+            "properties": {
+              "mentions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["source_hint", "summary", "sentiment", "notable"],
+                  "properties": {
+                    "source_hint": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "sentiment": { "type": "string", "enum": ["positive", "neutral", "negative"] },
+                    "notable": { "type": "boolean" }
+                  }
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+
+      node package {
+        type: code
+        label: "Package mentions"
+        code: @ts {
+          return {
+            keyword: context.nodes.root.output.keyword,
+            mentions: context.nodes.assess.output.mentions
+          }
+        }
+      }
+
+      flow {
+        root -> hunt
+        hunt -> assess
+        assess -> package
+      }
+    }
+  }
+
+  node collate {
+    type: code
+    label: "Collate sweep"
+    code: @ts {
+      const rows = (context.nodes.sweep_each.output || []).map(r => (r as any).package).filter(Boolean)
+      const flagged = []
+      for (const row of rows) {
+        for (const m of row.mentions) {
+          if (m.notable || m.sentiment === 'negative') {
+            flagged.push({
+              keyword: row.keyword,
+              source_hint: m.source_hint,
+              summary: m.summary,
+              sentiment: m.sentiment
+            })
+          }
+        }
+      }
+      return {
+        results: rows,
+        flagged: flagged,
+        has_flagged: flagged.length > 0,
+        swept: rows.length
+      }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anything notable?"
+    cases: ["alert", "quiet"]
+    router: @ts {
+      return context.nodes.collate.output.has_flagged ? 'alert' : 'quiet'
+    }
+  }
+
+  node alert_email {
+    type: email
+    label: "Mention alert"
+    from: "Radar <radar@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'Brand radar: ' + context.nodes.collate.output.flagged.length + ' notable mention(s)'
+    }
+    text: @ts {
+      const lines = context.nodes.collate.output.flagged.map(f => {
+        return '- [' + f.sentiment.toUpperCase() + '] ' + f.keyword + ' on ' + f.source_hint + ': ' + f.summary
+      })
+      return lines.join('\n')
+    }
+  }
+
+  node quiet {
+    type: code
+    label: "Nothing notable"
+    code: @ts {
+      return { quiet: true }
+    }
+  }
+
+  flow {
+    root -> dedupe
+    dedupe -> sweep_each
+    sweep_each -> collate
+    collate -> gate
+    gate -["alert"]-> alert_email
+    gate -["quiet"]-> quiet
+  }
+}
+
+workflow radar_brief {
+  label: "Weekly Brand Brief"
+  description: "Summarizes the week of mention sweeps into a share-of-voice brief."
+
+  root {
+    type: stream
+    label: "Read week of sweeps"
+    stream: mention_log
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 7 * 86400000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node narrate {
+    type: ai
+    label: "Write brief"
+    kind: text
+    model: "google/gemini-2.5-flash"
+    temperature: 0.4
+    maxTokens: 600
+    prompt: @ts {
+      const data = JSON.stringify(context.nodes.root.output).slice(0, 16000)
+      return 'You write weekly brand monitoring briefs. From the JSON of this week of mention sweeps, summarize per keyword: mention volume, sentiment balance, the most important mention, and any trend versus earlier in the week. End with one recommended action. Plain text, under 250 words.\n\n'
+        + data
+    }
+  }
+
+  node brief_email {
+    type: email
+    label: "Email brief"
+    from: "Radar <radar@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      return 'Weekly brand brief - ' + new Date().toISOString().slice(0, 10)
+    }
+    text: @ts {
+      return context.nodes.narrate.output
+    }
+  }
+
+  flow {
+    root -> narrate
+    narrate -> brief_email
+  }
+}
+
+stream keywords {
+  label: "Tracked keywords"
+  workflow: add_term
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["keyword", "note", "added_at"],
+          "properties": {
+            "keyword": { "type": "string" },
+            "note": { "type": "string" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.keyword ?? '').length > 1
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream mention_log {
+  label: "Mention sweeps"
+  workflow: scan_mentions
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["results", "swept_at"],
+          "properties": {
+            "results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "keyword": { "type": "string" },
+                  "mentions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "source_hint": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "sentiment": { "type": "string" },
+                        "notable": { "type": "boolean" }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "swept_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.nodes.collate?.output?.swept ?? 0) > 0
+      }
+      prepare: @ts {
+        return {
+          results: context.nodes.collate.output.results,
+          swept_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_keyword_added {
+  form:add_keyword -> add_term
+  enabled: true
+}
+
+trigger on_radar_tick {
+  schedule:radar_tick -> scan_mentions
+  enabled: true
+}
+
+trigger on_radar_weekly {
+  schedule:radar_weekly -> radar_brief
+  enabled: true
+}

@@ -1,0 +1,364 @@
+version: 1
+
+// PagerDuty-lite: a responder roster with weekly rotation, an escalation
+// chain driven by the uptime pipeline's incidents stream, and a public
+// acknowledge form. Unacked incidents escalate to the next responder
+// every 15 minutes until someone acks.
+
+form add_responder {
+  label: "Add Responder"
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["name", "email"],
+      "properties": {
+        "name": { "type": "string", "title": "Name" },
+        "email": { "type": "string", "title": "Email" },
+        "position": { "type": "number", "title": "Escalation order (1 = first)" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+form ack_incident {
+  label: "Acknowledge Incident"
+  description: "Paste the incident key from the page email."
+  visibility: public
+  enabled: true
+  schema: @json {
+    {
+      "type": "object",
+      "required": ["incident_key"],
+      "properties": {
+        "incident_key": { "type": "string", "title": "Incident key" },
+        "by": { "type": "string", "title": "Your name" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
+
+schedule page_tick {
+  label: "Paging tick"
+  cron: "*/5 * * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow register_responder {
+  label: "Register Responder"
+
+  root {
+    type: code
+    label: "Normalize responder"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["name", "email"],
+        "properties": {
+          "name": { "type": "string" },
+          "email": { "type": "string" },
+          "position": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      const input = context.nodes.root.input
+      return {
+        name: (input.name || '').trim(),
+        email: (input.email || '').toLowerCase().trim(),
+        position: Number(input.position || 99),
+        added_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow record_ack {
+  label: "Record Acknowledgement"
+
+  root {
+    type: code
+    label: "Normalize ack"
+    inputSchema: @json {
+      {
+        "type": "object",
+        "required": ["incident_key"],
+        "properties": {
+          "incident_key": { "type": "string" },
+          "by": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+    code: @ts {
+      return {
+        incident_key: (context.nodes.root.input.incident_key || '').trim(),
+        by: context.nodes.root.input.by || 'unknown',
+        acked_at: new Date().toISOString()
+      }
+    }
+  }
+}
+
+workflow page_oncall {
+  label: "Page On-Call"
+  description: "Pages the on-call responder for unacked incidents; escalates up the roster every 15 minutes."
+
+  root {
+    type: stream
+    label: "Read recent incidents"
+    stream: incidents
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 2 * 3600000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node read_acks {
+    type: stream
+    label: "Read acks"
+    stream: incident_acks
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_pages {
+    type: stream
+    label: "Read page log"
+    stream: page_log
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node read_team {
+    type: stream
+    label: "Read roster"
+    stream: responders
+    version: v1
+    filter: @ts {
+      return {}
+    }
+  }
+
+  node plan {
+    type: code
+    label: "Plan paging"
+    code: @ts {
+      const ESCALATE_AFTER_MS = 15 * 60000
+      const roster = (context.nodes.read_team.output || [])
+        .filter((r, i, arr) => arr.map(x => x.email).indexOf(r.email) === i)
+        .sort((a, b) => a.position - b.position)
+      if (roster.length === 0) return { has_page: false, incident_key: '', summary: '', level: 0, responder_name: '', responder_email: '', escalation: false }
+      // Weekly rotation: shift the roster by the week index.
+      const week = Math.floor(Date.now() / (7 * 86400000))
+      const shift = week % roster.length
+      const ordered = roster.slice(shift).concat(roster.slice(0, shift))
+      const ackedKeys = (context.nodes.read_acks.output || []).map(a => a.incident_key)
+      const pages = context.nodes.read_pages.output || []
+      const open = []
+      for (const rec of (context.nodes.root.output || [])) {
+        for (const t of (rec.transitions || [])) {
+          if (t.change !== 'down') continue
+          const key = t.url + '|' + t.at
+          if (ackedKeys.indexOf(key) >= 0) continue
+          open.push({ key: key, summary: t.name + ' (' + t.url + ') down at ' + t.at })
+        }
+      }
+      for (const inc of open) {
+        const history = pages.filter(p => p.incident_key === inc.key).sort((a, b) => b.level - a.level)
+        if (history.length === 0) {
+          const r = ordered[0]
+          return { has_page: true, incident_key: inc.key, summary: inc.summary, level: 0, responder_name: r.name, responder_email: r.email, escalation: false }
+        }
+        const last = history[0]
+        const age = Date.now() - new Date(last.paged_at).getTime()
+        const nextLevel = last.level + 1
+        if (age >= ESCALATE_AFTER_MS && nextLevel < ordered.length) {
+          const r = ordered[nextLevel]
+          return { has_page: true, incident_key: inc.key, summary: inc.summary, level: nextLevel, responder_name: r.name, responder_email: r.email, escalation: true }
+        }
+      }
+      return { has_page: false, incident_key: '', summary: '', level: 0, responder_name: '', responder_email: '', escalation: false }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["has_page", "incident_key", "summary", "level", "responder_name", "responder_email", "escalation"],
+        "properties": {
+          "has_page": { "type": "boolean" },
+          "incident_key": { "type": "string" },
+          "summary": { "type": "string" },
+          "level": { "type": "number" },
+          "responder_name": { "type": "string" },
+          "responder_email": { "type": "string" },
+          "escalation": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node gate {
+    type: switch
+    label: "Anyone to page?"
+    cases: ["page", "idle"]
+    router: @ts {
+      return context.nodes.plan.output.has_page ? 'page' : 'idle'
+    }
+  }
+
+  node send_page {
+    type: email
+    label: "Send page"
+    from: "On-Call <oncall@example.com>"
+    to: @ts {
+      return context.nodes.plan.output.responder_email
+    }
+    subject: @ts {
+      const p = context.nodes.plan.output
+      return (p.escalation ? 'ESCALATION L' + p.level + ': ' : 'PAGE: ') + p.summary
+    }
+    text: @ts {
+      const p = context.nodes.plan.output
+      return 'You are being paged' + (p.escalation ? ' (escalation level ' + p.level + ' - earlier pages were not acknowledged)' : '') + '.\n\n'
+        + p.summary + '\n\n'
+        + 'Acknowledge within 15 minutes or this escalates to the next responder.\n'
+        + 'Ack form: https://example.com/forms/ack_incident\n'
+        + 'Incident key: ' + p.incident_key
+    }
+  }
+
+  node idle {
+    type: code
+    label: "Nothing to page"
+    code: @ts {
+      return { quiet: true }
+    }
+  }
+
+  flow {
+    root -> read_acks
+    read_acks -> read_pages
+    read_pages -> read_team
+    read_team -> plan
+    plan -> gate
+    gate -["page"]-> send_page
+    gate -["idle"]-> idle
+  }
+}
+
+stream responders {
+  label: "On-call roster"
+  workflow: register_responder
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["name", "email", "position", "added_at"],
+          "properties": {
+            "name": { "type": "string" },
+            "email": { "type": "string" },
+            "position": { "type": "number" },
+            "added_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.email ?? '').indexOf('@') > 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream incident_acks {
+  label: "Incident acks"
+  workflow: record_ack
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["incident_key", "by", "acked_at"],
+          "properties": {
+            "incident_key": { "type": "string" },
+            "by": { "type": "string" },
+            "acked_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return (context.output.root?.incident_key ?? '').length > 0
+      }
+      prepare: @ts {
+        return context.output.root!
+      }
+    }
+  }
+}
+
+stream page_log {
+  label: "Page log"
+  workflow: page_oncall
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["incident_key", "level", "responder_email", "paged_at"],
+          "properties": {
+            "incident_key": { "type": "string" },
+            "level": { "type": "number" },
+            "responder_email": { "type": "string" },
+            "paged_at": { "type": "string" }
+          }
+        }
+      }
+      condition: @ts {
+        return context.nodes.plan?.output?.has_page === true
+      }
+      prepare: @ts {
+        const p = context.nodes.plan.output
+        return {
+          incident_key: p.incident_key,
+          level: p.level,
+          responder_email: p.responder_email,
+          paged_at: new Date().toISOString()
+        }
+      }
+    }
+  }
+}
+
+trigger on_responder_added {
+  form:add_responder -> register_responder
+  enabled: true
+}
+
+trigger on_ack {
+  form:ack_incident -> record_ack
+  enabled: true
+}
+
+trigger on_page_tick {
+  schedule:page_tick -> page_oncall
+  enabled: true
+}

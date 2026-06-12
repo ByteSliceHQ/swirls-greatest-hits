@@ -1,0 +1,147 @@
+version: 1
+
+// Task history digest: every morning, summarize the last 24 hours of
+// routed events (Zapier's task history page, but it comes to you,
+// written by AI, and it is free).
+
+schedule daily_ops_digest {
+  label: "Daily ops digest"
+  cron: "0 8 * * *"
+  timezone: "UTC"
+  enabled: true
+}
+
+workflow ops_digest {
+  label: "Daily Ops Digest"
+  description: "Counts the last 24 hours of routed events and emails an AI-written summary."
+
+  root {
+    type: stream
+    label: "Read last 24h of events"
+    stream: event_log
+    version: v1
+    filter: @ts {
+      const since = new Date(Date.now() - 86400000).toISOString()
+      return { created_at: { gte: since } }
+    }
+  }
+
+  node tally {
+    type: code
+    label: "Tally events"
+    code: @ts {
+      const events = context.nodes.root.output || []
+      const byRoute = (route) => events.filter(e => e.route === route).length
+      const sources = events
+        .map(e => e.source)
+        .filter((s, i, arr) => arr.indexOf(s) === i)
+      return {
+        digest_date: new Date().toISOString().slice(0, 10),
+        total_events: events.length,
+        lead_count: byRoute('lead'),
+        payment_count: byRoute('payment'),
+        support_count: byRoute('support'),
+        other_count: byRoute('other'),
+        sources: sources
+      }
+    }
+    schema: @json {
+      {
+        "type": "object",
+        "required": ["digest_date", "total_events", "lead_count", "payment_count", "support_count", "other_count", "sources"],
+        "properties": {
+          "digest_date": { "type": "string" },
+          "total_events": { "type": "number" },
+          "lead_count": { "type": "number" },
+          "payment_count": { "type": "number" },
+          "support_count": { "type": "number" },
+          "other_count": { "type": "number" },
+          "sources": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+
+  node narrate {
+    type: ai
+    label: "Write digest"
+    kind: text
+    model: "google/gemini-2.5-flash"
+    temperature: 0.4
+    maxTokens: 400
+    prompt: @ts {
+      return 'You write terse daily operations digests. Given the counts JSON below, write a plain-text summary in under 120 words: what came in, anything unusual (e.g. zero events, a spike in one category, many unrecognized events), and one suggestion if warranted. No markdown, no emojis.\n\n'
+        + JSON.stringify(context.nodes.tally.output)
+    }
+  }
+
+  node email_digest {
+    type: email
+    label: "Email digest"
+    from: "Swirls Zaps <zaps@example.com>"
+    to: "you@example.com"
+    subject: @ts {
+      const t = context.nodes.tally.output
+      return 'Ops digest ' + t.digest_date + ': ' + t.total_events + ' events'
+    }
+    text: @ts {
+      const t = context.nodes.tally.output
+      return context.nodes.narrate.output
+        + '\n\n---\n'
+        + 'Leads: ' + t.lead_count + '\n'
+        + 'Payments: ' + t.payment_count + '\n'
+        + 'Support: ' + t.support_count + '\n'
+        + 'Unrecognized: ' + t.other_count + '\n'
+        + 'Sources: ' + (t.sources.length > 0 ? t.sources.join(', ') : 'none')
+    }
+  }
+
+  flow {
+    root -> tally
+    tally -> narrate
+    narrate -> email_digest
+  }
+}
+
+stream digest_log {
+  label: "Digest history"
+  description: "One record per daily digest, for trend checks."
+  workflow: ops_digest
+  version: v1
+
+  versions: {
+    v1 {
+      schema: @json {
+        {
+          "type": "object",
+          "required": ["digest_date", "total_events", "lead_count", "payment_count", "support_count", "other_count"],
+          "properties": {
+            "digest_date": { "type": "string" },
+            "total_events": { "type": "number" },
+            "lead_count": { "type": "number" },
+            "payment_count": { "type": "number" },
+            "support_count": { "type": "number" },
+            "other_count": { "type": "number" }
+          }
+        }
+      }
+      prepare: @ts {
+        const t = context.nodes.tally.output
+        return {
+          digest_date: t.digest_date,
+          total_events: t.total_events,
+          lead_count: t.lead_count,
+          payment_count: t.payment_count,
+          support_count: t.support_count,
+          other_count: t.other_count
+        }
+      }
+    }
+  }
+}
+
+trigger on_daily_digest {
+  schedule:daily_ops_digest -> ops_digest
+  enabled: true
+}
